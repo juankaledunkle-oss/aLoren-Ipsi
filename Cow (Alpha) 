@@ -1,0 +1,1717 @@
+-- Target Engine: Roblox Luau (Client Executor / LocalScript)
+-- Includes: Box ESP (ignores anchored), Swim, Fly, Inf Zoom / Noclip Cam, 50 Studs Hover, Min 0.5 Studs Hover, Auto Kill (100u Up / 100u Orbit, No Anchored, No Players), Free-Move Auto Kill Cam (No Players), Auto Shoot (workspace.Musket.ShootEvent + Any Weapon, Living & Unanchored, No Players), Auto Equip Weapon, Weapon List & Refresh.
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local AimInfo = {
+	Function = {
+		Source = "[string \"SqesbqtAatGcbuFtLrvm\"]",
+		Type = "Luau function",
+		Name = "",
+		Address = "function: 0x055922f2383b9f70",
+		Protos = {},
+		Upvalues = {
+			{
+				UnreliableRemoteEvent = true,
+				RemoteEvent = true,
+				RemoteFunction = true,
+				BindableEvent = true,
+				BindableFunction = true
+			},
+			{
+				envname = "Cobalt",
+				version = "0.4.1",
+				shared = {}
+			},
+			{
+				invoke = { BindableFunction = true },
+				InvokeServer = { RemoteFunction = true },
+				invokeServer = { RemoteFunction = true },
+				FireServer = { UnreliableRemoteEvent = true, RemoteEvent = true },
+				fire = { BindableEvent = true },
+				Fire = { BindableEvent = true },
+				Invoke = { BindableFunction = true },
+				fireServer = { UnreliableRemoteEvent = true, RemoteEvent = true }
+			}
+		},
+		Arguments = {
+			Vector3.new(154.46780395507812, 0, -230.3619384765625)
+		},
+		Constants = {
+			"getnamecallmethod",
+			nil,
+			"typeof",
+			nil,
+			"Instance",
+			"ClassName",
+			"shared",
+			"Communicator",
+			"rawequal",
+			nil,
+			"ActorCommunicator",
+			"ShouldIgnore",
+			"getcallingscript",
+			nil,
+			"cloneref",
+			nil,
+			"NamecallHook"
+		}
+	},
+	Line = 2507,
+	ScriptPath = "Workspace.Musket.ShootEvent"
+}
+
+local function getActiveCamera()
+	return Workspace.CurrentCamera or Workspace:FindFirstChildOfClass("Camera")
+end
+
+local function getGuiParent()
+	local target = nil
+	pcall(function()
+		if type(gethui) == "function" then
+			target = gethui()
+		end
+	end)
+	if target then return target end
+
+	pcall(function()
+		local _ = CoreGui:GetChildren()
+		target = CoreGui
+	end)
+	if target then return target end
+
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local guiParent = getGuiParent()
+if not guiParent then return end
+
+for _, child in ipairs(guiParent:GetChildren()) do
+	if child.Name == "CompactBoxHud" or child.Name == "BoxEspOverlayFolder" then
+		pcall(function() child:Destroy() end)
+	end
+end
+
+for _, partName in ipairs({ "HudHoverFloor", "HudMinHoverFloor" }) do
+	local existing = Workspace:FindFirstChild(partName)
+	if existing then
+		pcall(function() existing:Destroy() end)
+	end
+end
+
+local origCam = {
+	CameraMaxZoomDistance = (pcall(function() return LocalPlayer.CameraMaxZoomDistance end) and LocalPlayer.CameraMaxZoomDistance) or 128,
+	CameraMinZoomDistance = (pcall(function() return LocalPlayer.CameraMinZoomDistance end) and LocalPlayer.CameraMinZoomDistance) or 0.5,
+	CameraMode = (pcall(function() return LocalPlayer.CameraMode end) and LocalPlayer.CameraMode) or Enum.CameraMode.Classic,
+	DevCameraOcclusionMode = (pcall(function() return LocalPlayer.DevCameraOcclusionMode end) and LocalPlayer.DevCameraOcclusionMode) or Enum.DevCameraOcclusionMode.Zoom,
+	FieldOfView = (pcall(function() return getActiveCamera() and getActiveCamera().FieldOfView end) and getActiveCamera().FieldOfView) or 70
+}
+
+local State = {
+	boxEspEnabled = false,
+	swimEnabled = false,
+	flyEnabled = false,
+	infCamZoomEnabled = false,
+	hover50Enabled = false,
+	minHoverEnabled = false,
+	autoKillEnabled = false,
+	akCamFollowEnabled = false,
+	autoShootEnabled = false,
+	autoEquipEnabled = false,
+	selectedWeaponName = nil,
+	selectedTargetModel = nil,
+	flySpeed = 150,
+	swimSpeed = 45,
+	akHeightOffset = 100,
+	akOrbitRadius = 100,
+	akOrbitSpeed = 5
+}
+
+local espCache = {}
+local connections = {}
+local movers = {}
+
+local function trackConn(conn)
+	if typeof(conn) == "RBXScriptConnection" then
+		table.insert(connections, conn)
+	end
+	return conn
+end
+
+local function getRoot(char)
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart")
+		or char:FindFirstChild("Torso")
+		or char:FindFirstChild("UpperTorso")
+		or char.PrimaryPart
+		or char:FindFirstChildWhichIsA("BasePart")
+end
+
+local function isHumanoidAlive(hum)
+	if not hum or hum.Health <= 0 then
+		return false
+	end
+	local stateOk, state = pcall(function() return hum:GetState() end)
+	if stateOk and state == Enum.HumanoidStateType.Dead then
+		return false
+	end
+	return true
+end
+
+local function isModelAnchored(model, hum)
+	local root = getRoot(model)
+	if root and root.Anchored then return true end
+	if hum and hum.Sit and hum.SeatPart then
+		local seat = hum.SeatPart
+		if seat.Anchored or (seat.AssemblyRootPart and seat.AssemblyRootPart.Anchored) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isPlayerCharacter(model)
+	if not model then return false end
+	if model == LocalPlayer.Character then return true end
+	return Players:GetPlayerFromCharacter(model) ~= nil
+end
+
+local function isValidUnanchoredHumanoid(model, ignorePlayers)
+	if not model or not model.Parent or model == LocalPlayer.Character then
+		return nil, nil
+	end
+	if ignorePlayers and isPlayerCharacter(model) then
+		return nil, nil
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local root = getRoot(model)
+	if not isHumanoidAlive(hum) or not root then
+		return nil, nil
+	end
+	if isModelAnchored(model, hum) then
+		return nil, nil
+	end
+	return hum, root
+end
+
+local function getLivingUnanchoredHrp(model, ignorePlayers)
+	if ignorePlayers and isPlayerCharacter(model) then
+		return nil, nil
+	end
+	local hum, root = isValidUnanchoredHumanoid(model, ignorePlayers)
+	if not hum or not root then
+		return nil, nil
+	end
+	local hrp = model:FindFirstChild("HumanoidRootPart")
+	if not hrp or not hrp:IsA("BasePart") or hrp.Anchored then
+		return nil, nil
+	end
+	return hum, hrp
+end
+
+local function addCorner(parent, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 5)
+	c.Parent = parent
+	return c
+end
+
+local function addStroke(parent, thickness, color, transparency)
+	local s = Instance.new("UIStroke")
+	s.Thickness = thickness or 1
+	s.Color = color
+	s.Transparency = transparency or 0.35
+	s.Parent = parent
+	return s
+end
+
+-- Root & Overlay GUI
+local gui = Instance.new("ScreenGui")
+gui.Name = "CompactBoxHud"
+gui.ResetOnSpawn = false
+gui.Enabled = true
+pcall(function() gui.IgnoreGuiInset = true end)
+pcall(function() gui.DisplayOrder = 2147483647 end)
+gui.Parent = guiParent
+
+local reopenBtn = Instance.new("TextButton")
+reopenBtn.Name = "ReopenButton"
+reopenBtn.Size = UDim2.new(0, 130, 0, 32)
+reopenBtn.Position = UDim2.new(0.5, -65, 0, 18)
+reopenBtn.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+reopenBtn.BackgroundTransparency = 0.15
+reopenBtn.BorderSizePixel = 0
+reopenBtn.Font = Enum.Font.GothamBold
+reopenBtn.Text = "Open HUD"
+reopenBtn.TextColor3 = Color3.fromRGB(220, 228, 245)
+reopenBtn.TextSize = 12
+reopenBtn.Visible = false
+reopenBtn.ZIndex = 40
+reopenBtn.Parent = gui
+addCorner(reopenBtn, 5)
+addStroke(reopenBtn, 1, Color3.fromRGB(70, 95, 135), 0.3)
+
+local panel = Instance.new("Frame")
+panel.Name = "MainPanel"
+panel.Size = UDim2.new(0, 310, 0, 742)
+panel.Position = UDim2.new(0.5, -155, 0.5, -371)
+panel.BackgroundColor3 = Color3.fromRGB(14, 16, 22)
+panel.BackgroundTransparency = 0.12
+panel.BorderSizePixel = 0
+panel.Parent = gui
+addCorner(panel, 6)
+addStroke(panel, 1, Color3.fromRGB(65, 85, 120), 0.35)
+
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 32)
+header.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+header.BackgroundTransparency = 0.1
+header.BorderSizePixel = 0
+header.Parent = panel
+addCorner(header, 6)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 1, 0)
+title.Position = UDim2.new(0, 12, 0, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.Text = "Vessel & Sight"
+title.TextColor3 = Color3.fromRGB(225, 232, 248)
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local hideBtn = Instance.new("TextButton")
+hideBtn.Size = UDim2.new(0, 28, 1, 0)
+hideBtn.Position = UDim2.new(1, -32, 0, 0)
+hideBtn.BackgroundTransparency = 1
+hideBtn.Font = Enum.Font.GothamBold
+hideBtn.Text = "×"
+hideBtn.TextColor3 = Color3.fromRGB(225, 110, 110)
+hideBtn.TextSize = 16
+hideBtn.Parent = header
+
+local body = Instance.new("ScrollingFrame")
+body.Name = "Body"
+body.Size = UDim2.new(1, -16, 1, -44)
+body.Position = UDim2.new(0, 8, 0, 38)
+body.BackgroundTransparency = 1
+body.BorderSizePixel = 0
+body.ScrollBarThickness = 4
+body.CanvasSize = UDim2.new(0, 0, 0, 760)
+body.Parent = panel
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Padding = UDim.new(0, 6)
+listLayout.Parent = body
+
+local function makeToggleBtn(text, order)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 32)
+	btn.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
+	btn.BackgroundTransparency = 0.15
+	btn.BorderSizePixel = 0
+	btn.Font = Enum.Font.GothamSemibold
+	btn.Text = text
+	btn.TextColor3 = Color3.fromRGB(215, 224, 240)
+	btn.TextSize = 12
+	btn.LayoutOrder = order
+	btn.Parent = body
+	addCorner(btn, 4)
+	return btn
+end
+
+local function makeSpeedRow(labelText, defaultVal, order)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 32)
+	row.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
+	row.BackgroundTransparency = 0.2
+	row.BorderSizePixel = 0
+	row.LayoutOrder = order
+	row.Parent = body
+	addCorner(row, 4)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.6, -8, 1, 0)
+	lbl.Position = UDim2.new(0, 10, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamSemibold
+	lbl.Text = labelText
+	lbl.TextColor3 = Color3.fromRGB(185, 198, 220)
+	lbl.TextSize = 12
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0, 84, 0, 24)
+	box.Position = UDim2.new(1, -92, 0.5, -12)
+	box.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
+	box.BorderSizePixel = 0
+	box.Font = Enum.Font.GothamBold
+	box.Text = tostring(defaultVal)
+	box.TextColor3 = Color3.fromRGB(140, 220, 255)
+	box.TextSize = 12
+	box.ClearTextOnFocus = false
+	box.Parent = row
+	addCorner(box, 4)
+
+	return box
+end
+
+local boxEspBtn = makeToggleBtn("Box ESP (No Anchored): OFF", 1)
+local swimBtn = makeToggleBtn("Swim: OFF", 2)
+local flyBtn = makeToggleBtn("Fly: OFF", 3)
+local infCamBtn = makeToggleBtn("Inf Zoom + Noclip Cam: OFF", 4)
+local hover50Btn = makeToggleBtn("50 Studs Hover (Standing): OFF", 5)
+local minHoverBtn = makeToggleBtn("Min 0.5 Studs Hover: OFF", 6)
+local autoKillBtn = makeToggleBtn("Auto Kill (100u Up / 100u Orbit): OFF", 7)
+local akCamBtn = makeToggleBtn("Auto Kill Cam (Free Move): OFF", 8)
+local autoShootBtn = makeToggleBtn("Auto Shoot (Musket / Any): OFF", 9)
+local autoEquipBtn = makeToggleBtn("Auto Equip Weapon: OFF", 10)
+local flySpeedBox = makeSpeedRow("Fly Speed:", State.flySpeed, 11)
+
+-- Weapon Selection List Section
+local weaponListSection = Instance.new("Frame")
+weaponListSection.Name = "WeaponListSection"
+weaponListSection.Size = UDim2.new(1, 0, 0, 126)
+weaponListSection.BackgroundColor3 = Color3.fromRGB(18, 22, 31)
+weaponListSection.BackgroundTransparency = 0.15
+weaponListSection.BorderSizePixel = 0
+weaponListSection.LayoutOrder = 12
+weaponListSection.Parent = body
+addCorner(weaponListSection, 4)
+addStroke(weaponListSection, 1, Color3.fromRGB(52, 68, 96), 0.4)
+
+local weaponHeader = Instance.new("Frame")
+weaponHeader.Size = UDim2.new(1, -8, 0, 24)
+weaponHeader.Position = UDim2.new(0, 4, 0, 4)
+weaponHeader.BackgroundTransparency = 1
+weaponHeader.Parent = weaponListSection
+
+local weaponTitle = Instance.new("TextLabel")
+weaponTitle.Size = UDim2.new(0.68, 0, 1, 0)
+weaponTitle.BackgroundTransparency = 1
+weaponTitle.Font = Enum.Font.GothamBold
+weaponTitle.Text = "Weapons: Auto (Musket / Any)"
+weaponTitle.TextColor3 = Color3.fromRGB(205, 220, 245)
+weaponTitle.TextSize = 11
+weaponTitle.TextXAlignment = Enum.TextXAlignment.Left
+weaponTitle.Parent = weaponHeader
+
+local refreshWeaponsBtn = Instance.new("TextButton")
+refreshWeaponsBtn.Size = UDim2.new(0.30, 0, 1, 0)
+refreshWeaponsBtn.Position = UDim2.new(0.70, 0, 0, 0)
+refreshWeaponsBtn.BackgroundColor3 = Color3.fromRGB(32, 39, 54)
+refreshWeaponsBtn.BorderSizePixel = 0
+refreshWeaponsBtn.Font = Enum.Font.GothamSemibold
+refreshWeaponsBtn.Text = "Refresh List"
+refreshWeaponsBtn.TextColor3 = Color3.fromRGB(150, 220, 255)
+refreshWeaponsBtn.TextSize = 10
+refreshWeaponsBtn.Parent = weaponHeader
+addCorner(refreshWeaponsBtn, 3)
+
+local weaponScroll = Instance.new("ScrollingFrame")
+weaponScroll.Size = UDim2.new(1, -8, 1, -34)
+weaponScroll.Position = UDim2.new(0, 4, 0, 30)
+weaponScroll.BackgroundTransparency = 1
+weaponScroll.BorderSizePixel = 0
+weaponScroll.ScrollBarThickness = 4
+weaponScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+weaponScroll.Parent = weaponListSection
+
+-- Humanoid Target List Section
+local humListSection = Instance.new("Frame")
+humListSection.Name = "HumanoidListSection"
+humListSection.Size = UDim2.new(1, 0, 0, 142)
+humListSection.BackgroundColor3 = Color3.fromRGB(18, 22, 31)
+humListSection.BackgroundTransparency = 0.15
+humListSection.BorderSizePixel = 0
+humListSection.LayoutOrder = 13
+humListSection.Parent = body
+addCorner(humListSection, 4)
+addStroke(humListSection, 1, Color3.fromRGB(52, 68, 96), 0.4)
+
+local humHeader = Instance.new("Frame")
+humHeader.Size = UDim2.new(1, -8, 0, 24)
+humHeader.Position = UDim2.new(0, 4, 0, 4)
+humHeader.BackgroundTransparency = 1
+humHeader.Parent = humListSection
+
+local humTitle = Instance.new("TextLabel")
+humTitle.Size = UDim2.new(0.66, 0, 1, 0)
+humTitle.BackgroundTransparency = 1
+humTitle.Font = Enum.Font.GothamBold
+humTitle.Text = "NPCs: Nearest Auto"
+humTitle.TextColor3 = Color3.fromRGB(205, 220, 245)
+humTitle.TextSize = 11
+humTitle.TextXAlignment = Enum.TextXAlignment.Left
+humTitle.Parent = humHeader
+
+local clearTargetBtn = Instance.new("TextButton")
+clearTargetBtn.Size = UDim2.new(0.32, 0, 1, 0)
+clearTargetBtn.Position = UDim2.new(0.68, 0, 0, 0)
+clearTargetBtn.BackgroundColor3 = Color3.fromRGB(32, 39, 54)
+clearTargetBtn.BorderSizePixel = 0
+clearTargetBtn.Font = Enum.Font.GothamSemibold
+clearTargetBtn.Text = "Auto Nearest"
+clearTargetBtn.TextColor3 = Color3.fromRGB(150, 220, 255)
+clearTargetBtn.TextSize = 10
+clearTargetBtn.Parent = humHeader
+addCorner(clearTargetBtn, 3)
+
+local humScroll = Instance.new("ScrollingFrame")
+humScroll.Size = UDim2.new(1, -8, 1, -34)
+humScroll.Position = UDim2.new(0, 4, 0, 30)
+humScroll.BackgroundTransparency = 1
+humScroll.BorderSizePixel = 0
+humScroll.ScrollBarThickness = 4
+humScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+humScroll.Parent = humListSection
+
+local function setToggleVisual(btn, prefix, active)
+	btn.Text = string.format("%s: %s", prefix, active and "ON" or "OFF")
+	btn.BackgroundColor3 = active and Color3.fromRGB(36, 78, 128) or Color3.fromRGB(24, 29, 40)
+	btn.TextColor3 = active and Color3.fromRGB(245, 250, 255) or Color3.fromRGB(215, 224, 240)
+end
+
+-- Weapon Discovery & Auto Equip Helpers (Compatible with any weapon)
+local function getAvailableWeapons()
+	local found = {}
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local char = LocalPlayer.Character
+
+	local containers = {}
+	if char then table.insert(containers, char) end
+	if backpack then table.insert(containers, backpack) end
+
+	for _, container in ipairs(containers) do
+		for _, child in ipairs(container:GetChildren()) do
+			if child:IsA("Tool") then
+				table.insert(found, {
+					Tool = child,
+					Name = child.Name,
+					Equipped = (char and child.Parent == char) or false
+				})
+			end
+		end
+	end
+
+	table.sort(found, function(a, b)
+		if a.Name == "Musket" and b.Name ~= "Musket" then return true end
+		if b.Name == "Musket" and a.Name ~= "Musket" then return false end
+		return a.Name:lower() < b.Name:lower()
+	end)
+
+	return found
+end
+
+local function pickWeaponTool()
+	local weapons = getAvailableWeapons()
+	if #weapons == 0 then return nil end
+
+	if State.selectedWeaponName then
+		for _, w in ipairs(weapons) do
+			if w.Name == State.selectedWeaponName and w.Tool and w.Tool.Parent then
+				return w.Tool
+			end
+		end
+	end
+
+	for _, w in ipairs(weapons) do
+		if w.Equipped and w.Tool and w.Tool.Parent then
+			return w.Tool
+		end
+	end
+
+	for _, w in ipairs(weapons) do
+		if w.Name == "Musket" and w.Tool and w.Tool.Parent then
+			return w.Tool
+		end
+	end
+
+	return weapons[1].Tool
+end
+
+local function equipSelectedWeapon()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local tool = pickWeaponTool()
+	if not tool or not tool.Parent then return nil end
+
+	if char and tool.Parent ~= char and hum and isHumanoidAlive(hum) then
+		pcall(function()
+			hum:EquipTool(tool)
+		end)
+	end
+	return tool
+end
+
+local function refreshWeaponList()
+	for _, child in ipairs(weaponScroll:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	local weapons = getAvailableWeapons()
+	local y = 2
+
+	if State.selectedWeaponName then
+		weaponTitle.Text = "Weapon: " .. State.selectedWeaponName
+	else
+		weaponTitle.Text = string.format("Weapons (%d): Auto", #weapons)
+	end
+
+	local autoRow = Instance.new("TextButton")
+	autoRow.Size = UDim2.new(1, -4, 0, 22)
+	autoRow.Position = UDim2.new(0, 2, 0, y)
+	autoRow.BackgroundColor3 = (State.selectedWeaponName == nil) and Color3.fromRGB(48, 92, 148) or Color3.fromRGB(25, 31, 43)
+	autoRow.BorderSizePixel = 0
+	autoRow.Font = Enum.Font.GothamSemibold
+	autoRow.Text = "Auto Select (Musket / Equipped / Any)"
+	autoRow.TextColor3 = Color3.fromRGB(220, 232, 250)
+	autoRow.TextSize = 10
+	autoRow.TextXAlignment = Enum.TextXAlignment.Left
+	autoRow.Parent = weaponScroll
+	addCorner(autoRow, 3)
+
+	local autoPad = Instance.new("UIPadding")
+	autoPad.PaddingLeft = UDim.new(0, 6)
+	autoPad.Parent = autoRow
+
+	autoRow.MouseButton1Click:Connect(function()
+		State.selectedWeaponName = nil
+		refreshWeaponList()
+	end)
+	y = y + 24
+
+	for _, w in ipairs(weapons) do
+		local isSelected = (State.selectedWeaponName == w.Name)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -4, 0, 22)
+		btn.Position = UDim2.new(0, 2, 0, y)
+		btn.BackgroundColor3 = isSelected and Color3.fromRGB(48, 92, 148) or Color3.fromRGB(25, 31, 43)
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamSemibold
+		btn.Text = w.Equipped and (w.Name .. " [Equipped]") or w.Name
+		btn.TextColor3 = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 220, 240)
+		btn.TextSize = 10
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.Parent = weaponScroll
+		addCorner(btn, 3)
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 6)
+		pad.Parent = btn
+
+		btn.MouseButton1Click:Connect(function()
+			if State.selectedWeaponName == w.Name then
+				State.selectedWeaponName = nil
+			else
+				State.selectedWeaponName = w.Name
+			end
+			refreshWeaponList()
+			if State.autoEquipEnabled then
+				equipSelectedWeapon()
+			end
+		end)
+
+		y = y + 24
+	end
+
+	weaponScroll.CanvasSize = UDim2.new(0, 0, 0, y + 4)
+end
+
+-- Box ESP (Ignores Anchored)
+local function createBoxEsp(model)
+	if espCache[model] or model == LocalPlayer.Character then return end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "BoxEspOverlayFolder"
+	folder.Parent = gui
+
+	local isPlayer = Players:GetPlayerFromCharacter(model) ~= nil
+	local boxCol = isPlayer and Color3.fromRGB(110, 215, 255) or Color3.fromRGB(255, 105, 105)
+
+	local lines = {}
+	for i = 1, 4 do
+		local line = Instance.new("Frame")
+		line.BackgroundColor3 = boxCol
+		line.BorderSizePixel = 0
+		line.Visible = false
+		line.Parent = folder
+		lines[i] = line
+	end
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(0, 220, 0, 16)
+	label.AnchorPoint = Vector2.new(0.5, 1)
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 11
+	label.TextColor3 = boxCol
+	label.TextStrokeTransparency = 0.3
+	label.TextStrokeColor3 = Color3.fromRGB(10, 12, 16)
+	label.Visible = false
+	label.Parent = folder
+
+	espCache[model] = {
+		Folder = folder,
+		Lines = lines,
+		Label = label,
+		IsPlayer = isPlayer
+	}
+end
+
+local function removeBoxEsp(model)
+	local entry = espCache[model]
+	if entry then
+		if entry.Folder then pcall(function() entry.Folder:Destroy() end) end
+		espCache[model] = nil
+	end
+end
+
+local function hideAllBoxes()
+	for _, entry in pairs(espCache) do
+		for _, line in ipairs(entry.Lines) do
+			line.Visible = false
+		end
+		if entry.Label then
+			entry.Label.Visible = false
+		end
+	end
+end
+
+task.spawn(function()
+	for i, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("Humanoid") and obj.Parent then
+			createBoxEsp(obj.Parent)
+		end
+		if i % 500 == 0 then
+			task.wait()
+		end
+	end
+end)
+
+trackConn(Workspace.DescendantAdded:Connect(function(obj)
+	if obj:IsA("Humanoid") and obj.Parent then
+		createBoxEsp(obj.Parent)
+	end
+end))
+
+trackConn(Workspace.DescendantRemoving:Connect(function(obj)
+	if obj:IsA("Humanoid") and obj.Parent then
+		removeBoxEsp(obj.Parent)
+	end
+end))
+
+do
+	local corners = table.create(8)
+	local PAD_PX = 8
+	local MIN_PX = 22
+	local MAX_PX = 360
+
+	trackConn(RunService.RenderStepped:Connect(function()
+		if not State.boxEspEnabled then return end
+		local cam = getActiveCamera()
+		if not cam then return end
+
+		local localRoot = getRoot(LocalPlayer.Character)
+		local originPos = localRoot and localRoot.Position or cam.CFrame.Position
+
+		for model, entry in pairs(espCache) do
+			local hum, root = isValidUnanchoredHumanoid(model, false)
+			if hum and root then
+				local cf, size
+				local ok, bCf, bSize = pcall(function() return model:GetBoundingBox() end)
+				if ok and bCf and bSize then
+					cf, size = bCf, bSize
+				else
+					cf, size = root.CFrame, root.Size
+				end
+
+				local hX, hY, hZ = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
+				corners[1] = cf * Vector3.new(-hX, -hY, -hZ)
+				corners[2] = cf * Vector3.new(hX, -hY, -hZ)
+				corners[3] = cf * Vector3.new(hX, hY, -hZ)
+				corners[4] = cf * Vector3.new(-hX, hY, -hZ)
+				corners[5] = cf * Vector3.new(-hX, -hY, hZ)
+				corners[6] = cf * Vector3.new(hX, -hY, hZ)
+				corners[7] = cf * Vector3.new(hX, hY, hZ)
+				corners[8] = cf * Vector3.new(-hX, hY, hZ)
+
+				local minX, minY = math.huge, math.huge
+				local maxX, maxY = -math.huge, -math.huge
+				local visibleCorners = 0
+
+				for i = 1, 8 do
+					local sp, onScreen = cam:WorldToViewportPoint(corners[i])
+					if onScreen and sp.Z > 0 then
+						visibleCorners = visibleCorners + 1
+					end
+					if sp.X < minX then minX = sp.X end
+					if sp.X > maxX then maxX = sp.X end
+					if sp.Y < minY then minY = sp.Y end
+					if sp.Y > maxY then maxY = sp.Y end
+				end
+
+				local centerSp, centerOn = cam:WorldToViewportPoint(cf.Position)
+				if visibleCorners > 0 and centerOn and centerSp.Z > 0 then
+					local spanW = math.max(maxX - minX, 0)
+					local spanH = math.max(maxY - minY, 0)
+					local side = math.clamp(math.max(spanW, spanH) + PAD_PX, MIN_PX, MAX_PX)
+					local half = side * 0.5
+					local left = centerSp.X - half
+					local top = centerSp.Y - half
+					local lines = entry.Lines
+
+					lines[1].Size = UDim2.new(0, side, 0, 1.5)
+					lines[1].Position = UDim2.new(0, left, 0, top)
+					lines[1].Visible = true
+
+					lines[2].Size = UDim2.new(0, side, 0, 1.5)
+					lines[2].Position = UDim2.new(0, left, 0, top + side)
+					lines[2].Visible = true
+
+					lines[3].Size = UDim2.new(0, 1.5, 0, side)
+					lines[3].Position = UDim2.new(0, left, 0, top)
+					lines[3].Visible = true
+
+					lines[4].Size = UDim2.new(0, 1.5, 0, side)
+					lines[4].Position = UDim2.new(0, left + side, 0, top)
+					lines[4].Visible = true
+
+					local dist = math.floor((originPos - root.Position).Magnitude)
+					entry.Label.Position = UDim2.new(0, centerSp.X, 0, top - 3)
+					entry.Label.Text = string.format("%s | %d HP | %dm", model.Name, math.floor(hum.Health), dist)
+					entry.Label.Visible = true
+				else
+					for _, line in ipairs(entry.Lines) do line.Visible = false end
+					entry.Label.Visible = false
+				end
+			else
+				for _, line in ipairs(entry.Lines) do line.Visible = false end
+				entry.Label.Visible = false
+			end
+		end
+	end))
+end
+
+-- 50 Studs Hover (Normal Standing Animation & Never Falling)
+local hoverConn = nil
+local hoverStateConn = nil
+local hoverRayParams = RaycastParams.new()
+hoverRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function ensureHoverFloor()
+	if movers.hoverFloor and movers.hoverFloor.Parent then
+		return movers.hoverFloor
+	end
+	local floor = Instance.new("Part")
+	floor.Name = "HudHoverFloor"
+	floor.Size = Vector3.new(32, 1, 32)
+	floor.Anchored = true
+	floor.CanCollide = true
+	floor.Transparency = 1
+	floor.Material = Enum.Material.SmoothPlastic
+	floor.TopSurface = Enum.SurfaceType.Smooth
+	floor.BottomSurface = Enum.SurfaceType.Smooth
+	floor.Parent = Workspace
+	movers.hoverFloor = floor
+	return floor
+end
+
+local function stopHover50()
+	if hoverConn then hoverConn:Disconnect() hoverConn = nil end
+	if hoverStateConn then hoverStateConn:Disconnect() hoverStateConn = nil end
+	if movers.hoverFloor then
+		pcall(function() movers.hoverFloor:Destroy() end)
+		movers.hoverFloor = nil
+	end
+end
+
+local function bindHoverHumGuard(hum)
+	if hoverStateConn then hoverStateConn:Disconnect() hoverStateConn = nil end
+	if not hum then return end
+	hoverStateConn = trackConn(hum.StateChanged:Connect(function(_, newState)
+		if (not State.hover50Enabled and not State.minHoverEnabled) or State.flyEnabled or State.swimEnabled or State.autoKillEnabled then return end
+		if newState == Enum.HumanoidStateType.Freefall then
+			pcall(function()
+				hum:ChangeState(Enum.HumanoidStateType.Running)
+			end)
+		end
+	end))
+end
+
+local function startHover50()
+	stopHover50()
+	local floor = ensureHoverFloor()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then bindHoverHumGuard(hum) end
+
+	hoverConn = trackConn(RunService.Heartbeat:Connect(function()
+		if not State.hover50Enabled then return end
+		local activeFloor = ensureHoverFloor()
+		if State.flyEnabled or State.swimEnabled or State.autoKillEnabled then
+			activeFloor.CanCollide = false
+			return
+		end
+
+		local c = LocalPlayer.Character
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local r = getRoot(c)
+		if not c or not h or not r then
+			activeFloor.CanCollide = false
+			return
+		end
+
+		if not hoverStateConn then
+			bindHoverHumGuard(h)
+		end
+
+		hoverRayParams.FilterDescendantsInstances = {c, activeFloor, movers.minHoverFloor}
+		local ray = Workspace:Raycast(r.Position + Vector3.new(0, 5, 0), Vector3.new(0, -500, 0), hoverRayParams)
+		local groundY = ray and ray.Position.Y or (r.Position.Y - 50)
+		local hipOffset = (h.HipHeight > 0 and h.HipHeight or 2) + 1.5
+		local targetRootY = groundY + 50.0
+		local floorTopY = targetRootY - hipOffset
+
+		activeFloor.CanCollide = true
+		activeFloor.CFrame = CFrame.new(r.Position.X, floorTopY - 0.5, r.Position.Z)
+
+		if r.Position.Y < targetRootY - 0.1 or r.AssemblyLinearVelocity.Y < 0 then
+			r.CFrame = CFrame.new(r.Position.X, targetRootY, r.Position.Z) * (r.CFrame - r.CFrame.Position)
+			r.AssemblyLinearVelocity = Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z)
+		end
+
+		pcall(function()
+			h.PlatformStand = false
+			if h:GetState() == Enum.HumanoidStateType.Freefall then
+				h:ChangeState(Enum.HumanoidStateType.Running)
+			end
+		end)
+	end))
+end
+
+-- Min 0.5 Studs Hover (Keeps you at least 0.5 studs above ground/surfaces, standing stance, no fall)
+local minHoverConn = nil
+local minHoverRayParams = RaycastParams.new()
+minHoverRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function ensureMinHoverFloor()
+	if movers.minHoverFloor and movers.minHoverFloor.Parent then
+		return movers.minHoverFloor
+	end
+	local floor = Instance.new("Part")
+	floor.Name = "HudMinHoverFloor"
+	floor.Size = Vector3.new(28, 1, 28)
+	floor.Anchored = true
+	floor.CanCollide = true
+	floor.Transparency = 1
+	floor.Material = Enum.Material.SmoothPlastic
+	floor.TopSurface = Enum.SurfaceType.Smooth
+	floor.BottomSurface = Enum.SurfaceType.Smooth
+	floor.Parent = Workspace
+	movers.minHoverFloor = floor
+	return floor
+end
+
+local function stopMinHover()
+	if minHoverConn then minHoverConn:Disconnect() minHoverConn = nil end
+	if movers.minHoverFloor then
+		pcall(function() movers.minHoverFloor:Destroy() end)
+		movers.minHoverFloor = nil
+	end
+end
+
+local function startMinHover()
+	stopMinHover()
+	local floor = ensureMinHoverFloor()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and not hoverStateConn then
+		bindHoverHumGuard(hum)
+	end
+
+	minHoverConn = trackConn(RunService.Heartbeat:Connect(function()
+		if not State.minHoverEnabled then return end
+		local activeFloor = ensureMinHoverFloor()
+		if State.flyEnabled or State.swimEnabled or State.hover50Enabled or State.autoKillEnabled then
+			activeFloor.CanCollide = false
+			return
+		end
+
+		local c = LocalPlayer.Character
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local r = getRoot(c)
+		if not c or not h or not r then
+			activeFloor.CanCollide = false
+			return
+		end
+
+		if not hoverStateConn then
+			bindHoverHumGuard(h)
+		end
+
+		minHoverRayParams.FilterDescendantsInstances = {c, activeFloor, movers.hoverFloor}
+		local ray = Workspace:Raycast(r.Position + Vector3.new(0, 4, 0), Vector3.new(0, -250, 0), minHoverRayParams)
+		if not ray then
+			activeFloor.CanCollide = false
+			return
+		end
+
+		local surfaceY = ray.Position.Y
+		local hipOffset = (h.HipHeight > 0 and h.HipHeight or 2) + 1.5
+		local minRootY = surfaceY + hipOffset + 0.5
+		local floorTopY = minRootY - hipOffset
+
+		activeFloor.CanCollide = true
+		activeFloor.CFrame = CFrame.new(r.Position.X, floorTopY - 0.5, r.Position.Z)
+
+		if r.Position.Y < minRootY - 0.05 or r.AssemblyLinearVelocity.Y < 0 then
+			r.CFrame = CFrame.new(r.Position.X, math.max(r.Position.Y, minRootY), r.Position.Z) * (r.CFrame - r.CFrame.Position)
+			r.AssemblyLinearVelocity = Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z)
+		end
+
+		pcall(function()
+			h.PlatformStand = false
+			if h:GetState() == Enum.HumanoidStateType.Freefall then
+				h:ChangeState(Enum.HumanoidStateType.Running)
+			end
+		end)
+	end))
+end
+
+-- Shared Living & Unanchored Humanoid Target Helpers (Ignores Players for Auto Kill, Auto Kill Cam & Auto Shoot)
+local function getHumanoidCandidates(ignorePlayers)
+	local list = {}
+	local seen = {}
+	local myChar = LocalPlayer.Character
+	local myRoot = getRoot(myChar)
+	local myPos = myRoot and myRoot.Position or Vector3.new()
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("Humanoid") and obj.Parent then
+			local model = obj.Parent
+			if not seen[model] then
+				local hum, root = isValidUnanchoredHumanoid(model, ignorePlayers)
+				if hum and root then
+					seen[model] = true
+					table.insert(list, {
+						Model = model,
+						Humanoid = hum,
+						Root = root,
+						Name = model.Name,
+						Health = hum.Health,
+						Distance = (myPos - root.Position).Magnitude
+					})
+				end
+			end
+		end
+	end
+
+	table.sort(list, function(a, b)
+		return a.Distance < b.Distance
+	end)
+
+	return list
+end
+
+local function pickTargetHumanoid()
+	if State.selectedTargetModel then
+		local hum, root = isValidUnanchoredHumanoid(State.selectedTargetModel, true)
+		if hum and root then
+			return State.selectedTargetModel, hum, root
+		end
+		State.selectedTargetModel = nil
+	end
+
+	local candidates = getHumanoidCandidates(true)
+	if #candidates > 0 then
+		return candidates[1].Model, candidates[1].Humanoid, candidates[1].Root
+	end
+	return nil, nil, nil
+end
+
+local function pickAutoShootTarget()
+	if State.selectedTargetModel then
+		local hum, hrp = getLivingUnanchoredHrp(State.selectedTargetModel, true)
+		if hum and hrp then
+			return State.selectedTargetModel, hum, hrp
+		end
+		State.selectedTargetModel = nil
+	end
+
+	local candidates = getHumanoidCandidates(true)
+	for _, item in ipairs(candidates) do
+		local hum, hrp = getLivingUnanchoredHrp(item.Model, true)
+		if hum and hrp then
+			return item.Model, hum, hrp
+		end
+	end
+	return nil, nil, nil
+end
+
+-- Free-Move Auto Kill Camera (Focuses on non-player target while letting you orbit/zoom freely)
+local akCamActiveSubject = nil
+
+local function releaseAutoKillCam()
+	akCamActiveSubject = nil
+	local cam = getActiveCamera()
+	if cam then
+		pcall(function()
+			if cam.CameraType == Enum.CameraType.Scriptable then
+				cam.CameraType = Enum.CameraType.Custom
+			end
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				cam.CameraSubject = hum
+			elseif getRoot(LocalPlayer.Character) then
+				cam.CameraSubject = getRoot(LocalPlayer.Character)
+			end
+		end)
+	end
+end
+
+local function updateAutoKillCam(targetModel, targetRoot)
+	if not State.autoKillEnabled or not State.akCamFollowEnabled or not targetModel or not targetRoot or isPlayerCharacter(targetModel) then
+		releaseAutoKillCam()
+		return
+	end
+	local cam = getActiveCamera()
+	if not cam then return end
+	pcall(function()
+		if cam.CameraType ~= Enum.CameraType.Custom then
+			cam.CameraType = Enum.CameraType.Custom
+		end
+		if cam.CameraSubject ~= targetRoot or akCamActiveSubject ~= targetRoot then
+			cam.CameraSubject = targetRoot
+			akCamActiveSubject = targetRoot
+		end
+	end)
+end
+
+-- Auto Kill (Fly to unanchored non-player target 100 studs up, orbit at 100 studs radius & 100 studs in air)
+local autoKillConn = nil
+local akOrbitAngle = 0
+
+local function refreshHumanoidList()
+	for _, child in ipairs(humScroll:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	local candidates = getHumanoidCandidates(true)
+	local y = 2
+
+	if State.selectedTargetModel then
+		local selHum, selRoot = isValidUnanchoredHumanoid(State.selectedTargetModel, true)
+		if not selHum or not selRoot then
+			State.selectedTargetModel = nil
+		end
+	end
+
+	if State.selectedTargetModel then
+		humTitle.Text = "Target: " .. State.selectedTargetModel.Name
+	else
+		humTitle.Text = string.format("NPCs (%d): Nearest", #candidates)
+	end
+
+	for _, item in ipairs(candidates) do
+		local isSelected = (State.selectedTargetModel == item.Model)
+		local rowBtn = Instance.new("TextButton")
+		rowBtn.Size = UDim2.new(1, -4, 0, 24)
+		rowBtn.Position = UDim2.new(0, 2, 0, y)
+		rowBtn.BackgroundColor3 = isSelected and Color3.fromRGB(48, 92, 148) or Color3.fromRGB(25, 31, 43)
+		rowBtn.BorderSizePixel = 0
+		rowBtn.Font = Enum.Font.GothamSemibold
+		rowBtn.Text = string.format("%s | %dHP | %dm", item.Name, math.floor(item.Health), math.floor(item.Distance))
+		rowBtn.TextColor3 = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 220, 240)
+		rowBtn.TextSize = 10
+		rowBtn.TextXAlignment = Enum.TextXAlignment.Left
+		rowBtn.Parent = humScroll
+		addCorner(rowBtn, 3)
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 6)
+		pad.Parent = rowBtn
+
+		rowBtn.MouseButton1Click:Connect(function()
+			if State.selectedTargetModel == item.Model then
+				State.selectedTargetModel = nil
+			else
+				State.selectedTargetModel = item.Model
+			end
+			refreshHumanoidList()
+		end)
+
+		y = y + 26
+	end
+
+	humScroll.CanvasSize = UDim2.new(0, 0, 0, y + 4)
+end
+
+local function stopAutoKill()
+	if autoKillConn then autoKillConn:Disconnect() autoKillConn = nil end
+	akOrbitAngle = 0
+	releaseAutoKillCam()
+	if movers.akBg then pcall(function() movers.akBg:Destroy() end) movers.akBg = nil end
+	if movers.akBv then pcall(function() movers.akBv:Destroy() end) movers.akBv = nil end
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum and not State.flyEnabled then
+		pcall(function() hum.PlatformStand = false end)
+	end
+end
+
+local function startAutoKill()
+	stopAutoKill()
+	refreshHumanoidList()
+
+	autoKillConn = trackConn(RunService.Heartbeat:Connect(function(dt)
+		if not State.autoKillEnabled then return end
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = getRoot(char)
+		if not char or not hum or not root then return end
+
+		local targetModel, _, targetRoot = pickTargetHumanoid()
+		if not targetModel or not targetRoot or isPlayerCharacter(targetModel) then
+			releaseAutoKillCam()
+			if movers.akBv then movers.akBv.Velocity = Vector3.zero end
+			return
+		end
+
+		updateAutoKillCam(targetModel, targetRoot)
+
+		if movers.hoverFloor then movers.hoverFloor.CanCollide = false end
+		if movers.minHoverFloor then movers.minHoverFloor.CanCollide = false end
+
+		if not movers.akBv or movers.akBv.Parent ~= root then
+			if movers.akBv then pcall(function() movers.akBv:Destroy() end) end
+			local bv = Instance.new("BodyVelocity")
+			bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+			bv.Velocity = Vector3.zero
+			bv.Parent = root
+			movers.akBv = bv
+		end
+
+		if not movers.akBg or movers.akBg.Parent ~= root then
+			if movers.akBg then pcall(function() movers.akBg:Destroy() end) end
+			local bg = Instance.new("BodyGyro")
+			bg.P = 9e4
+			bg.MaxTorque = Vector3.new(9e4, 9e4, 9e4)
+			bg.CFrame = root.CFrame
+			bg.Parent = root
+			movers.akBg = bg
+		end
+
+		pcall(function() hum.PlatformStand = true end)
+
+		local targetPos = targetRoot.Position
+		local elevatedCenter = targetPos + Vector3.new(0, State.akHeightOffset, 0)
+		akOrbitAngle = akOrbitAngle + (dt * State.akOrbitSpeed)
+
+		local orbitPos = elevatedCenter + Vector3.new(
+			math.cos(akOrbitAngle) * State.akOrbitRadius,
+			0,
+			math.sin(akOrbitAngle) * State.akOrbitRadius
+		)
+
+		local toOrbit = orbitPos - root.Position
+		local distToOrbit = toOrbit.Magnitude
+		local speed = math.max(State.flySpeed, 120)
+
+		if distToOrbit > 1.0 then
+			local step = math.min(speed * dt, distToOrbit)
+			local nextPos = root.Position + (toOrbit.Unit * step)
+			root.CFrame = CFrame.lookAt(nextPos, targetPos)
+			movers.akBv.Velocity = toOrbit.Unit * math.min(speed, distToOrbit / math.max(dt, 1 / 60))
+		else
+			root.CFrame = CFrame.lookAt(orbitPos, targetPos)
+			movers.akBv.Velocity = Vector3.zero
+		end
+		movers.akBg.CFrame = CFrame.lookAt(root.Position, targetPos)
+	end))
+end
+
+-- Auto Shoot (Uses workspace.Musket.ShootEvent + Any Weapon Compatibility)
+local autoShootConn = nil
+local lastShootClock = 0
+
+local function invokeShootRemote(remoteObj, ...)
+	if not remoteObj then return false end
+	local args = { ... }
+
+	if remoteObj:IsA("RemoteEvent") or remoteObj:IsA("UnreliableRemoteEvent") then
+		return pcall(function()
+			remoteObj:FireServer(table.unpack(args))
+		end)
+	elseif remoteObj:IsA("RemoteFunction") then
+		return pcall(function()
+			remoteObj:InvokeServer(table.unpack(args))
+		end)
+	elseif remoteObj:IsA("BindableEvent") then
+		return pcall(function()
+			remoteObj:Fire(table.unpack(args))
+		end)
+	elseif remoteObj:IsA("BindableFunction") then
+		return pcall(function()
+			remoteObj:Invoke(table.unpack(args))
+		end)
+	end
+	return false
+end
+
+local function collectShootRemotes(weaponTool)
+	local remotes = {}
+	local seen = {}
+
+	local function addRemote(obj)
+		if obj and not seen[obj] then
+			if obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("BindableEvent") or obj:IsA("BindableFunction") then
+				seen[obj] = true
+				table.insert(remotes, obj)
+			end
+		end
+	end
+
+	-- 1. Primary remote: workspace.Musket.ShootEvent
+	local musketModel = Workspace:FindFirstChild("Musket")
+	if musketModel then
+		addRemote(musketModel:FindFirstChild("ShootEvent"))
+	end
+
+	-- 2. Any ShootEvent / Aim / Fire / Shoot remote on the active weapon or matching weapon name
+	if weaponTool then
+		addRemote(weaponTool:FindFirstChild("ShootEvent"))
+		addRemote(weaponTool:FindFirstChild("Aim"))
+		for _, desc in ipairs(weaponTool:GetDescendants()) do
+			local lower = desc.Name:lower()
+			if desc.Name == "ShootEvent" or lower == "aim" or string.find(lower, "shoot", 1, true) or string.find(lower, "fire", 1, true) or string.find(lower, "aim", 1, true) then
+				addRemote(desc)
+			end
+		end
+	end
+
+	-- 3. Fallback matching remotes in Workspace / ReplicatedStorage
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if desc.Name == "ShootEvent" or desc.Name == "Aim" then
+			if desc.Parent and (desc.Parent.Name == "Musket" or (weaponTool and desc.Parent.Name == weaponTool.Name)) then
+				addRemote(desc)
+			end
+		end
+	end
+
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if desc.Name == "ShootEvent" or desc.Name == "Aim" then
+			if desc.Parent and (desc.Parent.Name == "Musket" or (weaponTool and desc.Parent.Name == weaponTool.Name)) then
+				addRemote(desc)
+			end
+		end
+	end
+
+	return remotes
+end
+
+local function shootTargetWithWeapon(weaponTool, targetHrp)
+	if not targetHrp or not targetHrp.Parent or targetHrp.Anchored then return end
+
+	local aimPos = targetHrp.Position
+	AimInfo.Function.Arguments[1] = aimPos
+
+	local remotes = collectShootRemotes(weaponTool)
+	local sent = false
+
+	for _, rem in ipairs(remotes) do
+		if invokeShootRemote(rem, aimPos) then
+			sent = true
+		end
+	end
+
+	if weaponTool and weaponTool.Parent == LocalPlayer.Character then
+		pcall(function()
+			weaponTool:Activate()
+		end)
+	elseif not sent then
+		for _, rem in ipairs(remotes) do
+			invokeShootRemote(rem, targetHrp.CFrame)
+		end
+	end
+end
+
+local function stopAutoShoot()
+	if autoShootConn then autoShootConn:Disconnect() autoShootConn = nil end
+end
+
+local function startAutoShoot()
+	stopAutoShoot()
+	autoShootConn = trackConn(RunService.Heartbeat:Connect(function()
+		if not State.autoShootEnabled then return end
+		local now = os.clock()
+		if now - lastShootClock < 0.1 then return end
+
+		if State.autoEquipEnabled then
+			equipSelectedWeapon()
+		end
+
+		local targetModel, targetHum, targetHrp = pickAutoShootTarget()
+		if not targetModel or not targetHum or not targetHrp or isPlayerCharacter(targetModel) then return end
+		if not isHumanoidAlive(targetHum) or targetHrp.Anchored then return end
+
+		local activeWeapon = pickWeaponTool()
+		lastShootClock = now
+		shootTargetWithWeapon(activeWeapon, targetHrp)
+	end))
+end
+
+-- Swim
+local swimConn = nil
+local function stopSwim()
+	if swimConn then swimConn:Disconnect() swimConn = nil end
+	if movers.swimBv then pcall(function() movers.swimBv:Destroy() end) movers.swimBv = nil end
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, false)
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+	end
+end
+
+local function startSwim()
+	stopSwim()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = getRoot(char)
+	if not hum or not root then return end
+
+	pcall(function()
+		hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, true)
+		hum:ChangeState(Enum.HumanoidStateType.Swimming)
+	end)
+
+	local bv = Instance.new("BodyVelocity")
+	bv.MaxForce = Vector3.new(9e4, 9e4, 9e4)
+	bv.Velocity = Vector3.zero
+	bv.Parent = root
+	movers.swimBv = bv
+
+	swimConn = trackConn(RunService.Heartbeat:Connect(function()
+		if not State.swimEnabled then return end
+		local c = LocalPlayer.Character
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local r = getRoot(c)
+		local cam = getActiveCamera()
+		if not h or not r or not cam then return end
+
+		pcall(function()
+			if h:GetState() ~= Enum.HumanoidStateType.Swimming then
+				h:ChangeState(Enum.HumanoidStateType.Swimming)
+			end
+		end)
+
+		if not movers.swimBv or movers.swimBv.Parent ~= r then
+			if movers.swimBv then pcall(function() movers.swimBv:Destroy() end) end
+			local nextBv = Instance.new("BodyVelocity")
+			nextBv.MaxForce = Vector3.new(9e4, 9e4, 9e4)
+			nextBv.Parent = r
+			movers.swimBv = nextBv
+		end
+
+		local dir = Vector3.zero
+		if h.MoveDirection.Magnitude > 0 then
+			local flat = cam.CFrame:VectorToObjectSpace(h.MoveDirection)
+			dir = (cam.CFrame.LookVector * -flat.Z) + (cam.CFrame.RightVector * flat.X)
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cam.CFrame.LookVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cam.CFrame.LookVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cam.CFrame.RightVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cam.CFrame.RightVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0, 1, 0) end
+
+		local speed = math.max(h.WalkSpeed, State.swimSpeed)
+		movers.swimBv.Velocity = dir.Magnitude > 0 and (dir.Unit * speed) or Vector3.zero
+	end))
+end
+
+-- Fly
+local flyConn = nil
+local function stopFly()
+	if flyConn then flyConn:Disconnect() flyConn = nil end
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum then pcall(function() hum.PlatformStand = false end) end
+	if movers.flyBg then pcall(function() movers.flyBg:Destroy() end) movers.flyBg = nil end
+	if movers.flyBv then pcall(function() movers.flyBv:Destroy() end) movers.flyBv = nil end
+end
+
+local function startFly()
+	stopFly()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = getRoot(char)
+	if not hum or not root then return end
+
+	pcall(function() hum.PlatformStand = true end)
+
+	local bg = Instance.new("BodyGyro")
+	bg.P = 9e4
+	bg.MaxTorque = Vector3.new(9e4, 9e4, 9e4)
+	bg.CFrame = root.CFrame
+	bg.Parent = root
+	movers.flyBg = bg
+
+	local bv = Instance.new("BodyVelocity")
+	bv.MaxForce = Vector3.new(9e4, 9e4, 9e4)
+	bv.Velocity = Vector3.zero
+	bv.Parent = root
+	movers.flyBv = bv
+
+	flyConn = trackConn(RunService.RenderStepped:Connect(function()
+		if not State.flyEnabled then return end
+		local c = LocalPlayer.Character
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local r = getRoot(c)
+		local cam = getActiveCamera()
+		if not h or not r or not cam or not movers.flyBg or not movers.flyBv then return end
+
+		if movers.flyBg.Parent ~= r then movers.flyBg.Parent = r end
+		if movers.flyBv.Parent ~= r then movers.flyBv.Parent = r end
+
+		movers.flyBg.CFrame = cam.CFrame
+		local dir = Vector3.zero
+		if h.MoveDirection.Magnitude > 0 then
+			local flat = cam.CFrame:VectorToObjectSpace(h.MoveDirection)
+			dir = (cam.CFrame.LookVector * -flat.Z) + (cam.CFrame.RightVector * flat.X)
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cam.CFrame.LookVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cam.CFrame.LookVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cam.CFrame.RightVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cam.CFrame.RightVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0, 1, 0) end
+
+		movers.flyBv.Velocity = dir.Magnitude > 0 and (dir.Unit * State.flySpeed) or Vector3.new(0, 0.1, 0)
+	end))
+end
+
+-- Infinite Zoom + Noclip Camera
+local camConn = nil
+local function stopInfCam()
+	if camConn then camConn:Disconnect() camConn = nil end
+	pcall(function()
+		LocalPlayer.CameraMaxZoomDistance = origCam.CameraMaxZoomDistance
+		LocalPlayer.CameraMinZoomDistance = origCam.CameraMinZoomDistance
+		LocalPlayer.CameraMode = origCam.CameraMode
+		LocalPlayer.DevCameraOcclusionMode = origCam.DevCameraOcclusionMode
+		local cam = getActiveCamera()
+		if cam then
+			cam.CameraType = Enum.CameraType.Custom
+			cam.FieldOfView = origCam.FieldOfView
+		end
+	end)
+end
+
+local function startInfCam()
+	stopInfCam()
+	pcall(function()
+		LocalPlayer.CameraMaxZoomDistance = 999999
+		LocalPlayer.CameraMinZoomDistance = 0.5
+		LocalPlayer.CameraMode = Enum.CameraMode.Classic
+		LocalPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+	end)
+
+	camConn = trackConn(RunService.Heartbeat:Connect(function()
+		if not State.infCamZoomEnabled then return end
+		pcall(function()
+			if LocalPlayer.CameraMaxZoomDistance ~= 999999 then
+				LocalPlayer.CameraMaxZoomDistance = 999999
+			end
+			if LocalPlayer.DevCameraOcclusionMode ~= Enum.DevCameraOcclusionMode.Invisicam then
+				LocalPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+			end
+		end)
+	end))
+end
+
+-- Controls & Drag
+boxEspBtn.MouseButton1Click:Connect(function()
+	State.boxEspEnabled = not State.boxEspEnabled
+	setToggleVisual(boxEspBtn, "Box ESP (No Anchored)", State.boxEspEnabled)
+	if not State.boxEspEnabled then hideAllBoxes() end
+end)
+
+swimBtn.MouseButton1Click:Connect(function()
+	State.swimEnabled = not State.swimEnabled
+	setToggleVisual(swimBtn, "Swim", State.swimEnabled)
+	if State.swimEnabled then startSwim() else stopSwim() end
+end)
+
+flyBtn.MouseButton1Click:Connect(function()
+	State.flyEnabled = not State.flyEnabled
+	setToggleVisual(flyBtn, "Fly", State.flyEnabled)
+	if State.flyEnabled then startFly() else stopFly() end
+end)
+
+infCamBtn.MouseButton1Click:Connect(function()
+	State.infCamZoomEnabled = not State.infCamZoomEnabled
+	setToggleVisual(infCamBtn, "Inf Zoom + Noclip Cam", State.infCamZoomEnabled)
+	if State.infCamZoomEnabled then startInfCam() else stopInfCam() end
+end)
+
+hover50Btn.MouseButton1Click:Connect(function()
+	State.hover50Enabled = not State.hover50Enabled
+	setToggleVisual(hover50Btn, "50 Studs Hover (Standing)", State.hover50Enabled)
+	if State.hover50Enabled then startHover50() else stopHover50() end
+end)
+
+minHoverBtn.MouseButton1Click:Connect(function()
+	State.minHoverEnabled = not State.minHoverEnabled
+	setToggleVisual(minHoverBtn, "Min 0.5 Studs Hover", State.minHoverEnabled)
+	if State.minHoverEnabled then startMinHover() else stopMinHover() end
+end)
+
+autoKillBtn.MouseButton1Click:Connect(function()
+	State.autoKillEnabled = not State.autoKillEnabled
+	setToggleVisual(autoKillBtn, "Auto Kill (100u Up / 100u Orbit)", State.autoKillEnabled)
+	if State.autoKillEnabled then startAutoKill() else stopAutoKill() end
+end)
+
+akCamBtn.MouseButton1Click:Connect(function()
+	State.akCamFollowEnabled = not State.akCamFollowEnabled
+	setToggleVisual(akCamBtn, "Auto Kill Cam (Free Move)", State.akCamFollowEnabled)
+	if not State.akCamFollowEnabled then
+		releaseAutoKillCam()
+	end
+end)
+
+autoShootBtn.MouseButton1Click:Connect(function()
+	State.autoShootEnabled = not State.autoShootEnabled
+	setToggleVisual(autoShootBtn, "Auto Shoot (Musket / Any)", State.autoShootEnabled)
+	if State.autoShootEnabled then
+		if State.autoEquipEnabled then equipSelectedWeapon() end
+		startAutoShoot()
+	else
+		stopAutoShoot()
+	end
+end)
+
+autoEquipBtn.MouseButton1Click:Connect(function()
+	State.autoEquipEnabled = not State.autoEquipEnabled
+	setToggleVisual(autoEquipBtn, "Auto Equip Weapon", State.autoEquipEnabled)
+	if State.autoEquipEnabled then
+		equipSelectedWeapon()
+	end
+end)
+
+refreshWeaponsBtn.MouseButton1Click:Connect(function()
+	refreshWeaponList()
+end)
+
+clearTargetBtn.MouseButton1Click:Connect(function()
+	State.selectedTargetModel = nil
+	refreshHumanoidList()
+end)
+
+flySpeedBox.FocusLost:Connect(function()
+	local val = tonumber(flySpeedBox.Text)
+	if val and val > 0 then
+		State.flySpeed = val
+		flySpeedBox.Text = tostring(val)
+	else
+		flySpeedBox.Text = tostring(State.flySpeed)
+	end
+end)
+
+hideBtn.MouseButton1Click:Connect(function()
+	panel.Visible = false
+	reopenBtn.Visible = true
+end)
+
+reopenBtn.MouseButton1Click:Connect(function()
+	panel.Visible = true
+	reopenBtn.Visible = false
+end)
+
+refreshWeaponList()
+refreshHumanoidList()
+
+task.spawn(function()
+	while gui.Parent do
+		if panel.Visible then
+			refreshHumanoidList()
+			refreshWeaponList()
+		end
+		if State.autoEquipEnabled then
+			equipSelectedWeapon()
+		end
+		task.wait(1.0)
+	end
+end)
+
+trackConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
+	if hoverStateConn then hoverStateConn:Disconnect() hoverStateConn = nil end
+	task.wait(0.25)
+	if State.autoEquipEnabled then
+		equipSelectedWeapon()
+	end
+	refreshWeaponList()
+	if State.flyEnabled then
+		startFly()
+	end
+	if State.swimEnabled then
+		startSwim()
+	end
+	if State.autoKillEnabled then
+		startAutoKill()
+	end
+	if State.autoShootEnabled then
+		startAutoShoot()
+	end
+	if State.hover50Enabled or State.minHoverEnabled then
+		local hum = newChar:WaitForChild("Humanoid", 5)
+		if hum then bindHoverHumGuard(hum) end
+	end
+end))
+
+do
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = panel.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+
+	header.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if input == dragInput and dragging then
+			local delta = input.Position - dragStart
+			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+end
