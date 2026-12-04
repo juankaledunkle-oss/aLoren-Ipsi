@@ -1,5 +1,5 @@
 -- Target Engine: Roblox Luau (Client Executor / LocalScript)
--- Includes: Box ESP (ignores anchored), Swim, Fly, Inf Zoom / Noclip Cam, 50 Studs Hover, Min 0.5 Studs Hover, Auto Kill (100u Up / 100u Orbit, No Anchored, No Players), Free-Move Auto Kill Cam (No Players), Auto Shoot (workspace.Musket.ShootEvent + Any Weapon, Living & Unanchored, No Players), Auto Equip Weapon, Weapon List & Refresh.
+-- Includes: Box ESP (ignores anchored), Swim, Fly, Inf Zoom / Noclip Cam, 50 Studs Hover, Min 0.5 Studs Hover, Auto Kill (100u Up / 100u Orbit, No Anchored, No Players), Free-Move Auto Kill Cam (No Players), Auto Shoot (workspace.Musket.ShootEvent + Any Weapon, Living & Unanchored, No Players), Auto Equip Weapon, Combo Pack Toggle, Weapon List & Refresh.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -129,6 +129,7 @@ local State = {
 	akCamFollowEnabled = false,
 	autoShootEnabled = false,
 	autoEquipEnabled = false,
+	comboPackEnabled = false,
 	selectedWeaponName = nil,
 	selectedTargetModel = nil,
 	flySpeed = 150,
@@ -264,8 +265,8 @@ addStroke(reopenBtn, 1, Color3.fromRGB(70, 95, 135), 0.3)
 
 local panel = Instance.new("Frame")
 panel.Name = "MainPanel"
-panel.Size = UDim2.new(0, 310, 0, 742)
-panel.Position = UDim2.new(0.5, -155, 0.5, -371)
+panel.Size = UDim2.new(0, 310, 0, 780)
+panel.Position = UDim2.new(0.5, -155, 0.5, -390)
 panel.BackgroundColor3 = Color3.fromRGB(14, 16, 22)
 panel.BackgroundTransparency = 0.12
 panel.BorderSizePixel = 0
@@ -310,7 +311,7 @@ body.Position = UDim2.new(0, 8, 0, 38)
 body.BackgroundTransparency = 1
 body.BorderSizePixel = 0
 body.ScrollBarThickness = 4
-body.CanvasSize = UDim2.new(0, 0, 0, 760)
+body.CanvasSize = UDim2.new(0, 0, 0, 800)
 body.Parent = panel
 
 local listLayout = Instance.new("UIListLayout")
@@ -381,7 +382,8 @@ local autoKillBtn = makeToggleBtn("Auto Kill (100u Up / 100u Orbit): OFF", 7)
 local akCamBtn = makeToggleBtn("Auto Kill Cam (Free Move): OFF", 8)
 local autoShootBtn = makeToggleBtn("Auto Shoot (Musket / Any): OFF", 9)
 local autoEquipBtn = makeToggleBtn("Auto Equip Weapon: OFF", 10)
-local flySpeedBox = makeSpeedRow("Fly Speed:", State.flySpeed, 11)
+local comboPackBtn = makeToggleBtn("Swim + 0.5u Hover + AK + Shoot + Wpn: OFF", 11)
+local flySpeedBox = makeSpeedRow("Fly Speed:", State.flySpeed, 12)
 
 -- Weapon Selection List Section
 local weaponListSection = Instance.new("Frame")
@@ -390,7 +392,7 @@ weaponListSection.Size = UDim2.new(1, 0, 0, 126)
 weaponListSection.BackgroundColor3 = Color3.fromRGB(18, 22, 31)
 weaponListSection.BackgroundTransparency = 0.15
 weaponListSection.BorderSizePixel = 0
-weaponListSection.LayoutOrder = 12
+weaponListSection.LayoutOrder = 13
 weaponListSection.Parent = body
 addCorner(weaponListSection, 4)
 addStroke(weaponListSection, 1, Color3.fromRGB(52, 68, 96), 0.4)
@@ -439,7 +441,7 @@ humListSection.Size = UDim2.new(1, 0, 0, 142)
 humListSection.BackgroundColor3 = Color3.fromRGB(18, 22, 31)
 humListSection.BackgroundTransparency = 0.15
 humListSection.BorderSizePixel = 0
-humListSection.LayoutOrder = 13
+humListSection.LayoutOrder = 14
 humListSection.Parent = body
 addCorner(humListSection, 4)
 addStroke(humListSection, 1, Color3.fromRGB(52, 68, 96), 0.4)
@@ -485,6 +487,15 @@ local function setToggleVisual(btn, prefix, active)
 	btn.Text = string.format("%s: %s", prefix, active and "ON" or "OFF")
 	btn.BackgroundColor3 = active and Color3.fromRGB(36, 78, 128) or Color3.fromRGB(24, 29, 40)
 	btn.TextColor3 = active and Color3.fromRGB(245, 250, 255) or Color3.fromRGB(215, 224, 240)
+end
+
+local function syncComboVisual()
+	State.comboPackEnabled = State.swimEnabled
+		and State.minHoverEnabled
+		and State.autoKillEnabled
+		and State.autoShootEnabled
+		and State.autoEquipEnabled
+	setToggleVisual(comboPackBtn, "Swim + 0.5u Hover + AK + Shoot + Wpn", State.comboPackEnabled)
 end
 
 -- Weapon Discovery & Auto Equip Helpers (Compatible with any weapon)
@@ -1105,7 +1116,156 @@ local function updateAutoKillCam(targetModel, targetRoot)
 	end)
 end
 
--- Auto Kill (Fly to unanchored non-player target 100 studs up, orbit at 100 studs radius & 100 studs in air)
+-- Auto Shoot (Uses workspace.Musket.ShootEvent + Any Weapon Compatibility)
+local autoShootConn = nil
+local lastShootClock = 0
+local lastIdleShotClock = 0
+
+local function invokeShootRemote(remoteObj, ...)
+	if not remoteObj then return false end
+	local args = { ... }
+
+	if remoteObj:IsA("RemoteEvent") or remoteObj:IsA("UnreliableRemoteEvent") then
+		return pcall(function()
+			remoteObj:FireServer(table.unpack(args))
+		end)
+	elseif remoteObj:IsA("RemoteFunction") then
+		return pcall(function()
+			remoteObj:InvokeServer(table.unpack(args))
+		end)
+	elseif remoteObj:IsA("BindableEvent") then
+		return pcall(function()
+			remoteObj:Fire(table.unpack(args))
+		end)
+	elseif remoteObj:IsA("BindableFunction") then
+		return pcall(function()
+			remoteObj:Invoke(table.unpack(args))
+		end)
+	end
+	return false
+end
+
+local function collectShootRemotes(weaponTool)
+	local remotes = {}
+	local seen = {}
+
+	local function addRemote(obj)
+		if obj and not seen[obj] then
+			if obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("BindableEvent") or obj:IsA("BindableFunction") then
+				seen[obj] = true
+				table.insert(remotes, obj)
+			end
+		end
+	end
+
+	-- 1. Primary remote: workspace.Musket.ShootEvent
+	local musketModel = Workspace:FindFirstChild("Musket")
+	if musketModel then
+		addRemote(musketModel:FindFirstChild("ShootEvent"))
+	end
+
+	-- 2. Any ShootEvent / Aim / Fire / Shoot remote on the active weapon or matching weapon name
+	if weaponTool then
+		addRemote(weaponTool:FindFirstChild("ShootEvent"))
+		addRemote(weaponTool:FindFirstChild("Aim"))
+		for _, desc in ipairs(weaponTool:GetDescendants()) do
+			local lower = desc.Name:lower()
+			if desc.Name == "ShootEvent" or lower == "aim" or string.find(lower, "shoot", 1, true) or string.find(lower, "fire", 1, true) or string.find(lower, "aim", 1, true) then
+				addRemote(desc)
+			end
+		end
+	end
+
+	-- 3. Fallback matching remotes in Workspace / ReplicatedStorage
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if desc.Name == "ShootEvent" or desc.Name == "Aim" then
+			if desc.Parent and (desc.Parent.Name == "Musket" or (weaponTool and desc.Parent.Name == weaponTool.Name)) then
+				addRemote(desc)
+			end
+		end
+	end
+
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if desc.Name == "ShootEvent" or desc.Name == "Aim" then
+			if desc.Parent and (desc.Parent.Name == "Musket" or (weaponTool and desc.Parent.Name == weaponTool.Name)) then
+				addRemote(desc)
+			end
+		end
+	end
+
+	return remotes
+end
+
+local function shootAtPosition(weaponTool, aimPos, fallbackCf)
+	if not aimPos then return end
+	AimInfo.Function.Arguments[1] = aimPos
+
+	local remotes = collectShootRemotes(weaponTool)
+	local sent = false
+
+	for _, rem in ipairs(remotes) do
+		if invokeShootRemote(rem, aimPos) then
+			sent = true
+		end
+	end
+
+	if weaponTool and weaponTool.Parent == LocalPlayer.Character then
+		pcall(function()
+			weaponTool:Activate()
+		end)
+	elseif not sent and fallbackCf then
+		for _, rem in ipairs(remotes) do
+			invokeShootRemote(rem, fallbackCf)
+		end
+	end
+end
+
+local function shootTargetWithWeapon(weaponTool, targetHrp)
+	if not targetHrp or not targetHrp.Parent or targetHrp.Anchored then return end
+	shootAtPosition(weaponTool, targetHrp.Position, targetHrp.CFrame)
+end
+
+local function shootBelowRoot(root)
+	if not root or not root.Parent then return end
+	local now = os.clock()
+	if now - lastIdleShotClock < 0.1 then return end
+	lastIdleShotClock = now
+
+	if State.autoEquipEnabled then
+		equipSelectedWeapon()
+	end
+
+	local weaponTool = pickWeaponTool()
+	local belowPos = root.Position - Vector3.new(0, 10, 0)
+	shootAtPosition(weaponTool, belowPos, CFrame.lookAt(belowPos, root.Position))
+end
+
+local function stopAutoShoot()
+	if autoShootConn then autoShootConn:Disconnect() autoShootConn = nil end
+end
+
+local function startAutoShoot()
+	stopAutoShoot()
+	autoShootConn = trackConn(RunService.Heartbeat:Connect(function()
+		if not State.autoShootEnabled then return end
+		local now = os.clock()
+		if now - lastShootClock < 0.1 then return end
+
+		if State.autoEquipEnabled then
+			equipSelectedWeapon()
+		end
+
+		local targetModel, targetHum, targetHrp = pickAutoShootTarget()
+		if not targetModel or not targetHum or not targetHrp or isPlayerCharacter(targetModel) then return end
+		if not isHumanoidAlive(targetHum) or targetHrp.Anchored then return end
+
+		local activeWeapon = pickWeaponTool()
+		lastShootClock = now
+		shootTargetWithWeapon(activeWeapon, targetHrp)
+	end))
+end
+
+-- Auto Kill (Fly to unanchored non-player target 100 studs up, orbit at 100 studs radius & 100 studs in air; shoot straight below when targetless)
 local autoKillConn = nil
 local akOrbitAngle = 0
 
@@ -1193,6 +1353,7 @@ local function startAutoKill()
 		if not targetModel or not targetRoot or isPlayerCharacter(targetModel) then
 			releaseAutoKillCam()
 			if movers.akBv then movers.akBv.Velocity = Vector3.zero end
+			shootBelowRoot(root)
 			return
 		end
 
@@ -1246,136 +1407,6 @@ local function startAutoKill()
 			movers.akBv.Velocity = Vector3.zero
 		end
 		movers.akBg.CFrame = CFrame.lookAt(root.Position, targetPos)
-	end))
-end
-
--- Auto Shoot (Uses workspace.Musket.ShootEvent + Any Weapon Compatibility)
-local autoShootConn = nil
-local lastShootClock = 0
-
-local function invokeShootRemote(remoteObj, ...)
-	if not remoteObj then return false end
-	local args = { ... }
-
-	if remoteObj:IsA("RemoteEvent") or remoteObj:IsA("UnreliableRemoteEvent") then
-		return pcall(function()
-			remoteObj:FireServer(table.unpack(args))
-		end)
-	elseif remoteObj:IsA("RemoteFunction") then
-		return pcall(function()
-			remoteObj:InvokeServer(table.unpack(args))
-		end)
-	elseif remoteObj:IsA("BindableEvent") then
-		return pcall(function()
-			remoteObj:Fire(table.unpack(args))
-		end)
-	elseif remoteObj:IsA("BindableFunction") then
-		return pcall(function()
-			remoteObj:Invoke(table.unpack(args))
-		end)
-	end
-	return false
-end
-
-local function collectShootRemotes(weaponTool)
-	local remotes = {}
-	local seen = {}
-
-	local function addRemote(obj)
-		if obj and not seen[obj] then
-			if obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("BindableEvent") or obj:IsA("BindableFunction") then
-				seen[obj] = true
-				table.insert(remotes, obj)
-			end
-		end
-	end
-
-	-- 1. Primary remote: workspace.Musket.ShootEvent
-	local musketModel = Workspace:FindFirstChild("Musket")
-	if musketModel then
-		addRemote(musketModel:FindFirstChild("ShootEvent"))
-	end
-
-	-- 2. Any ShootEvent / Aim / Fire / Shoot remote on the active weapon or matching weapon name
-	if weaponTool then
-		addRemote(weaponTool:FindFirstChild("ShootEvent"))
-		addRemote(weaponTool:FindFirstChild("Aim"))
-		for _, desc in ipairs(weaponTool:GetDescendants()) do
-			local lower = desc.Name:lower()
-			if desc.Name == "ShootEvent" or lower == "aim" or string.find(lower, "shoot", 1, true) or string.find(lower, "fire", 1, true) or string.find(lower, "aim", 1, true) then
-				addRemote(desc)
-			end
-		end
-	end
-
-	-- 3. Fallback matching remotes in Workspace / ReplicatedStorage
-	for _, desc in ipairs(Workspace:GetDescendants()) do
-		if desc.Name == "ShootEvent" or desc.Name == "Aim" then
-			if desc.Parent and (desc.Parent.Name == "Musket" or (weaponTool and desc.Parent.Name == weaponTool.Name)) then
-				addRemote(desc)
-			end
-		end
-	end
-
-	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
-		if desc.Name == "ShootEvent" or desc.Name == "Aim" then
-			if desc.Parent and (desc.Parent.Name == "Musket" or (weaponTool and desc.Parent.Name == weaponTool.Name)) then
-				addRemote(desc)
-			end
-		end
-	end
-
-	return remotes
-end
-
-local function shootTargetWithWeapon(weaponTool, targetHrp)
-	if not targetHrp or not targetHrp.Parent or targetHrp.Anchored then return end
-
-	local aimPos = targetHrp.Position
-	AimInfo.Function.Arguments[1] = aimPos
-
-	local remotes = collectShootRemotes(weaponTool)
-	local sent = false
-
-	for _, rem in ipairs(remotes) do
-		if invokeShootRemote(rem, aimPos) then
-			sent = true
-		end
-	end
-
-	if weaponTool and weaponTool.Parent == LocalPlayer.Character then
-		pcall(function()
-			weaponTool:Activate()
-		end)
-	elseif not sent then
-		for _, rem in ipairs(remotes) do
-			invokeShootRemote(rem, targetHrp.CFrame)
-		end
-	end
-end
-
-local function stopAutoShoot()
-	if autoShootConn then autoShootConn:Disconnect() autoShootConn = nil end
-end
-
-local function startAutoShoot()
-	stopAutoShoot()
-	autoShootConn = trackConn(RunService.Heartbeat:Connect(function()
-		if not State.autoShootEnabled then return end
-		local now = os.clock()
-		if now - lastShootClock < 0.1 then return end
-
-		if State.autoEquipEnabled then
-			equipSelectedWeapon()
-		end
-
-		local targetModel, targetHum, targetHrp = pickAutoShootTarget()
-		if not targetModel or not targetHum or not targetHrp or isPlayerCharacter(targetModel) then return end
-		if not isHumanoidAlive(targetHum) or targetHrp.Anchored then return end
-
-		local activeWeapon = pickWeaponTool()
-		lastShootClock = now
-		shootTargetWithWeapon(activeWeapon, targetHrp)
 	end))
 end
 
@@ -1560,6 +1591,7 @@ swimBtn.MouseButton1Click:Connect(function()
 	State.swimEnabled = not State.swimEnabled
 	setToggleVisual(swimBtn, "Swim", State.swimEnabled)
 	if State.swimEnabled then startSwim() else stopSwim() end
+	syncComboVisual()
 end)
 
 flyBtn.MouseButton1Click:Connect(function()
@@ -1584,12 +1616,14 @@ minHoverBtn.MouseButton1Click:Connect(function()
 	State.minHoverEnabled = not State.minHoverEnabled
 	setToggleVisual(minHoverBtn, "Min 0.5 Studs Hover", State.minHoverEnabled)
 	if State.minHoverEnabled then startMinHover() else stopMinHover() end
+	syncComboVisual()
 end)
 
 autoKillBtn.MouseButton1Click:Connect(function()
 	State.autoKillEnabled = not State.autoKillEnabled
 	setToggleVisual(autoKillBtn, "Auto Kill (100u Up / 100u Orbit)", State.autoKillEnabled)
 	if State.autoKillEnabled then startAutoKill() else stopAutoKill() end
+	syncComboVisual()
 end)
 
 akCamBtn.MouseButton1Click:Connect(function()
@@ -1609,6 +1643,7 @@ autoShootBtn.MouseButton1Click:Connect(function()
 	else
 		stopAutoShoot()
 	end
+	syncComboVisual()
 end)
 
 autoEquipBtn.MouseButton1Click:Connect(function()
@@ -1617,6 +1652,44 @@ autoEquipBtn.MouseButton1Click:Connect(function()
 	if State.autoEquipEnabled then
 		equipSelectedWeapon()
 	end
+	syncComboVisual()
+end)
+
+comboPackBtn.MouseButton1Click:Connect(function()
+	local targetState = not (
+		State.swimEnabled
+		and State.minHoverEnabled
+		and State.autoKillEnabled
+		and State.autoShootEnabled
+		and State.autoEquipEnabled
+	)
+
+	State.swimEnabled = targetState
+	State.minHoverEnabled = targetState
+	State.autoKillEnabled = targetState
+	State.autoShootEnabled = targetState
+	State.autoEquipEnabled = targetState
+
+	setToggleVisual(swimBtn, "Swim", State.swimEnabled)
+	setToggleVisual(minHoverBtn, "Min 0.5 Studs Hover", State.minHoverEnabled)
+	setToggleVisual(autoKillBtn, "Auto Kill (100u Up / 100u Orbit)", State.autoKillEnabled)
+	setToggleVisual(autoShootBtn, "Auto Shoot (Musket / Any)", State.autoShootEnabled)
+	setToggleVisual(autoEquipBtn, "Auto Equip Weapon", State.autoEquipEnabled)
+
+	if targetState then
+		startSwim()
+		startMinHover()
+		equipSelectedWeapon()
+		startAutoKill()
+		startAutoShoot()
+	else
+		stopSwim()
+		stopMinHover()
+		stopAutoKill()
+		stopAutoShoot()
+	end
+
+	syncComboVisual()
 end)
 
 refreshWeaponsBtn.MouseButton1Click:Connect(function()
