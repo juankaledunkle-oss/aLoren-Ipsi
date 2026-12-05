@@ -1,0 +1,4590 @@
+-- Target Engine: Roblox Luau
+-- Khilasks Main Script | White, Grey & Black + Neon Theme | Compact UI | Clear Descriptive Labels
+-- Includes: ESPs, Settings, UI, Stats Table, Notes Tab, Active Fling Ctrl Tab, OmniFling + Ping/Adaptive Hitbox Predictor + Fling Swim State/Anim
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+local StarterGui = game:GetService("StarterGui")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = game:GetService("VirtualUser")
+local Stats = game:GetService("Stats")
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+
+if env.KhilasksInstance and type(env.KhilasksInstance.Terminate) == "function" then
+	pcall(function()
+		env.KhilasksInstance.Terminate()
+	end)
+end
+
+local queueOnTeleport = (syn and syn.queue_on_teleport) or queue_on_teleport or (fluxus and fluxus.queue_on_teleport)
+if queueOnTeleport then
+	pcall(function()
+		local currentPlaceId = game.PlaceId
+		local currentJobId = game.JobId
+		local queuedAt = os.time()
+
+		local payload = string.format([[
+            local expectedPlaceId = %d
+            local expectedJobId = %q
+            local queuedAt = %d
+            local maxAgeSeconds = 120
+
+            if game.PlaceId == expectedPlaceId and (os.time() - queuedAt) <= maxAgeSeconds then
+                loadstring(game:HttpGet("https://raw.githubusercontent.com/juankaledunkle-oss/aLoren-Ipsi/refs/main/Universality"))()
+            end
+        ]], currentPlaceId, currentJobId, queuedAt)
+
+		queueOnTeleport(payload)
+	end)
+end
+
+local function isFiniteNumber(n)
+	return type(n) == "number" and n == n and math.abs(n) ~= math.huge
+end
+
+local function isFiniteVector3(v)
+	return typeof(v) == "Vector3" and isFiniteNumber(v.X) and isFiniteNumber(v.Y) and isFiniteNumber(v.Z)
+end
+
+local function getActiveCamera()
+	return Workspace.CurrentCamera or Workspace:FindFirstChildOfClass("Camera")
+end
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local networkJitterState = {
+	LastPingMs = nil,
+	JitterMs = 0,
+	LastSampleClock = nil
+}
+
+local function getEstimatedPingSeconds()
+	local pingMs = nil
+	pcall(function()
+		if typeof(LocalPlayer.GetNetworkPing) == "function" then
+			local netPing = LocalPlayer:GetNetworkPing()
+			if isFiniteNumber(netPing) and netPing > 0 then
+				pingMs = netPing * 1000
+			end
+		end
+	end)
+	if not pingMs then
+		pcall(function()
+			local netPerf = Stats and Stats:FindFirstChild("Network")
+			local serverStats = netPerf and netPerf:FindFirstChild("ServerStatsItem")
+			local dataPing = serverStats and serverStats:FindFirstChild("Data Ping")
+			if dataPing and typeof(dataPing.GetValue) == "function" then
+				local val = dataPing:GetValue()
+				if isFiniteNumber(val) and val > 0 then
+					pingMs = val
+				end
+			end
+		end)
+	end
+	if not pingMs or pingMs <= 0 then
+		return 0.14
+	end
+
+	local now = os.clock()
+	if networkJitterState.LastPingMs and networkJitterState.LastSampleClock then
+		local dt = math.clamp(now - networkJitterState.LastSampleClock, 0.02, 2.0)
+		local diff = math.abs(pingMs - networkJitterState.LastPingMs)
+		local alpha = math.clamp(dt * 3.5, 0.1, 0.85)
+		networkJitterState.JitterMs = networkJitterState.JitterMs + ((diff - networkJitterState.JitterMs) * alpha)
+	end
+	networkJitterState.LastPingMs = pingMs
+	networkJitterState.LastSampleClock = now
+
+	return math.clamp((pingMs / 1000) * 0.65, 0.04, 0.65)
+end
+
+local function getAdaptiveNetworkFactor()
+	local pingSec = getEstimatedPingSeconds()
+	local jitterSec = math.clamp((networkJitterState.JitterMs or 0) / 1000, 0, 0.25)
+	local pingRatio = math.clamp(pingSec / 0.14, 0.65, 2.2)
+	local jitterBonus = jitterSec * 0.6
+	return math.clamp(pingRatio + jitterBonus, 0.65, 2.5)
+end
+
+-- Ping & Adaptive Net+Speed Hitbox Predictor
+local PingHitboxPredictor = {}
+PingHitboxPredictor.__index = PingHitboxPredictor
+
+local ADAPTIVE_WINDOW_MAX = 8
+local ADAPTIVE_MAX_ACCEL = 180
+
+function PingHitboxPredictor.new()
+	return setmetatable({
+		Enabled = false,
+		AdaptiveNetSpeedEnabled = false,
+		History = setmetatable({}, { __mode = "k" }),
+		LastPingSec = 0.14
+	}, PingHitboxPredictor)
+end
+
+function PingHitboxPredictor:SetEnabled(enabled)
+	self.Enabled = (enabled == true)
+end
+
+function PingHitboxPredictor:SetAdaptiveNetSpeedEnabled(enabled)
+	self.AdaptiveNetSpeedEnabled = (enabled == true)
+end
+
+function PingHitboxPredictor:IsAnyActive()
+	return (self.Enabled == true) or (self.AdaptiveNetSpeedEnabled == true)
+end
+
+function PingHitboxPredictor:ResetTarget(targetPart)
+	if targetPart then
+		self.History[targetPart] = nil
+	end
+end
+
+function PingHitboxPredictor:ClearAll()
+	table.clear(self.History)
+end
+
+local function pushAdaptiveSample(rec, pos, vel, now)
+	if not rec.Samples then
+		rec.Samples = {}
+		rec.ReplInterval = 1 / 20
+		rec.LastReplClock = now
+	end
+
+	local movedDist = (pos - rec.LastPos).Magnitude
+	if movedDist > 0.02 then
+		local replDt = now - (rec.LastReplClock or now)
+		if replDt > 0.008 and replDt < 0.6 then
+			rec.ReplInterval = (rec.ReplInterval * 0.65) + (replDt * 0.35)
+		end
+		rec.LastReplClock = now
+	end
+
+	table.insert(rec.Samples, {
+		pos = pos,
+		vel = vel,
+		t = now
+	})
+	while #rec.Samples > ADAPTIVE_WINDOW_MAX do
+		table.remove(rec.Samples, 1)
+	end
+
+	local samples = rec.Samples
+	local count = #samples
+	if count < 2 then
+		return vel, Vector3.zero, vel.Magnitude
+	end
+
+	local weightedVelSum = Vector3.zero
+	local weightSum = 0
+	local weightedSpeedSum = 0
+
+	for i = 2, count do
+		local prev = samples[i - 1]
+		local cur = samples[i]
+		local dt = cur.t - prev.t
+		if dt > 1e-4 and dt <= 0.45 then
+			local stepVel = (cur.pos - prev.pos) / dt
+			local instVel = cur.vel
+			local sampleVel = (instVel.Magnitude > 1.5 and instVel.Magnitude < 350)
+				and stepVel:Lerp(instVel, 0.35)
+				or stepVel
+			local w = (i - 1) * math.clamp(dt * 60, 0.25, 2.0)
+			weightedVelSum = weightedVelSum + (sampleVel * w)
+			weightedSpeedSum = weightedSpeedSum + (sampleVel.Magnitude * w)
+			weightSum = weightSum + w
+		end
+	end
+
+	local estVel = (weightSum > 1e-5) and (weightedVelSum / weightSum) or vel
+	local estSpeed = (weightSum > 1e-5) and (weightedSpeedSum / weightSum) or estVel.Magnitude
+
+	local estAccel = Vector3.zero
+	if count >= 3 then
+		local earliest = samples[1]
+		local mid = samples[math.floor((count + 1) / 2)]
+		local latest = samples[count]
+		local dt1 = mid.t - earliest.t
+		local dt2 = latest.t - mid.t
+		if dt1 > 1e-3 and dt2 > 1e-3 then
+			local vEarly = (mid.pos - earliest.pos) / dt1
+			local vLate = (latest.pos - mid.pos) / dt2
+			local totalSpan = math.max(latest.t - earliest.t, 1e-3)
+			local rawAccel = (vLate - vEarly) / totalSpan
+			local mag = rawAccel.Magnitude
+			if mag > ADAPTIVE_MAX_ACCEL then
+				rawAccel = (rawAccel / mag) * ADAPTIVE_MAX_ACCEL
+			end
+			estAccel = rawAccel
+		end
+	end
+
+	return estVel, estAccel, estSpeed
+end
+
+function PingHitboxPredictor:UpdateSample(part, now)
+	if not part or not part:IsA("BasePart") or not part.Parent then
+		return nil
+	end
+	local pos = part.Position
+	if not isFiniteVector3(pos) then
+		return nil
+	end
+
+	local vel = Vector3.zero
+	pcall(function()
+		vel = part.AssemblyLinearVelocity
+	end)
+	if not isFiniteVector3(vel) then
+		vel = part.Velocity
+	end
+	if not isFiniteVector3(vel) then
+		vel = Vector3.zero
+	end
+
+	local rec = self.History[part]
+	if not rec then
+		rec = {
+			LastPos = pos,
+			LastVel = vel,
+			Accel = Vector3.zero,
+			SpeedAvg = vel.Magnitude,
+			LastTime = now,
+			LagSpikeBoost = 0,
+			Samples = { { pos = pos, vel = vel, t = now } },
+			ReplInterval = 1 / 20,
+			LastReplClock = now
+		}
+		self.History[part] = rec
+		return rec
+	end
+
+	local dt = math.clamp(now - (rec.LastTime or now), 1 / 240, 0.5)
+	if dt > 1e-4 then
+		local deltaPos = pos - rec.LastPos
+		local impliedVel = deltaPos / dt
+		local blendedVel = (vel.Magnitude > 1) and vel:Lerp(impliedVel, 0.55) or impliedVel
+		local rawAccel = (blendedVel - rec.LastVel) / dt
+		local clampedAccel = Vector3.new(
+			math.clamp(rawAccel.X, -250, 250),
+			math.clamp(rawAccel.Y, -250, 250),
+			math.clamp(rawAccel.Z, -250, 250)
+		)
+		rec.Accel = rec.Accel:Lerp(clampedAccel, 0.4)
+		rec.SpeedAvg = ((rec.SpeedAvg or blendedVel.Magnitude) * 0.7) + (blendedVel.Magnitude * 0.3)
+
+		local snapDist = deltaPos.Magnitude
+		if snapDist > 4.5 and dt < 0.25 then
+			rec.LagSpikeBoost = math.clamp(rec.LagSpikeBoost + 0.08, 0, 0.24)
+		else
+			rec.LagSpikeBoost = math.max(0, rec.LagSpikeBoost - dt * 0.25)
+		end
+
+		if self.AdaptiveNetSpeedEnabled then
+			local winVel, winAccel, winSpeed = pushAdaptiveSample(rec, pos, vel, now)
+			rec.AdaptiveVel = winVel
+			rec.AdaptiveAccel = winAccel
+			rec.AdaptiveSpeed = winSpeed
+		end
+
+		rec.LastVel = blendedVel
+		rec.LastPos = pos
+		rec.LastTime = now
+	end
+
+	return rec
+end
+
+function PingHitboxPredictor:Predict(targetPart, extraLeadSec)
+	if not targetPart or not targetPart:IsA("BasePart") or not targetPart.Parent then
+		return Vector3.zero, Vector3.zero, Vector3.zero, 0
+	end
+	local actualPos = targetPart.Position
+	if not isFiniteVector3(actualPos) then
+		return Vector3.zero, Vector3.zero, Vector3.zero, 0
+	end
+
+	local now = os.clock()
+	local rec = self:UpdateSample(targetPart, now)
+	local pingSec = getEstimatedPingSeconds()
+	self.LastPingSec = pingSec
+
+	if not self:IsAnyActive() or not rec then
+		return actualPos, Vector3.zero, Vector3.zero, pingSec
+	end
+
+	if self.AdaptiveNetSpeedEnabled then
+		local vel = rec.AdaptiveVel or rec.LastVel
+		local accel = rec.AdaptiveAccel or Vector3.zero
+		local speed = math.max(vel.Magnitude, rec.AdaptiveSpeed or 0)
+		local netFactor = getAdaptiveNetworkFactor()
+		local speedFactor = math.clamp(0.72 + (speed / 90), 0.72, 1.85)
+		local jitterSec = math.clamp((networkJitterState.JitterMs or 0) / 1000, 0, 0.25)
+		local staleAge = math.clamp(now - (rec.LastReplClock or now), 0, 0.25)
+		local replLead = math.clamp((rec.ReplInterval or 0.05) * 0.5, 0.01, 0.12)
+
+		local leadTime = math.clamp(
+			((pingSec * netFactor) + staleAge + replLead + (extraLeadSec or 0)) * speedFactor + (rec.LagSpikeBoost or 0) + (jitterSec * 0.5),
+			0.02,
+			0.95
+		)
+
+		local projected = actualPos + (vel * leadTime) + (accel * (0.5 * leadTime * leadTime))
+		if speed < 1.0 and accel.Magnitude < 3.0 then
+			projected = actualPos
+		end
+		if not isFiniteVector3(projected) then
+			projected = actualPos
+		end
+		return projected, vel, accel, leadTime
+	end
+
+	local vel = rec.LastVel
+	local accel = rec.Accel
+	local leadTime = math.clamp(pingSec + (extraLeadSec or 0) + (rec.LagSpikeBoost or 0), 0.03, 0.85)
+	local projected = actualPos + (vel * leadTime) + (accel * (0.5 * leadTime * leadTime))
+
+	if vel.Magnitude < 1.5 and accel.Magnitude < 4.0 then
+		projected = actualPos
+	end
+
+	if not isFiniteVector3(projected) then
+		projected = actualPos
+	end
+
+	return projected, vel, accel, leadTime
+end
+
+local predictor = PingHitboxPredictor.new()
+
+local function isSelfCharacter(charModel, humanoid)
+	if not charModel then return false end
+	local myChar = LocalPlayer.Character
+	if myChar and (charModel == myChar or charModel:IsDescendantOf(myChar) or myChar:IsDescendantOf(charModel)) then
+		return true
+	end
+	if Players:GetPlayerFromCharacter(charModel) == LocalPlayer then
+		return true
+	end
+	if humanoid and myChar and humanoid:IsDescendantOf(myChar) then
+		return true
+	end
+	return false
+end
+
+local function getGuiParent()
+	local target = nil
+	pcall(function()
+		if type(gethui) == "function" then
+			local h = gethui()
+			if typeof(h) == "Instance" then
+				target = h
+			end
+		end
+	end)
+	if target then return target end
+
+	pcall(function()
+		local _ = CoreGui:GetChildren()
+		target = CoreGui
+	end)
+	if target then return target end
+
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local guiParent = getGuiParent()
+if not guiParent then
+	warn("Khilasks: Unable to resolve a valid GUI container.")
+	return
+end
+
+local function destroyExistingGuiInContainer(parent)
+	if not parent then return end
+	pcall(function()
+		for _, child in ipairs(parent:GetChildren()) do
+			if child.Name == "KhilasksGui" or child.Name == "RayfieldStyleGui" or child.Name == "ESPContainerFolder" then
+				child:Destroy()
+			end
+		end
+	end)
+end
+
+local function destroyAllExistingGuis()
+	destroyExistingGuiInContainer(guiParent)
+	destroyExistingGuiInContainer(CoreGui)
+	pcall(function()
+		local h = (type(gethui) == "function") and gethui() or nil
+		if typeof(h) == "Instance" then
+			destroyExistingGuiInContainer(h)
+		end
+	end)
+	pcall(function()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		destroyExistingGuiInContainer(pg)
+	end)
+end
+
+destroyAllExistingGuis()
+
+-- Grouped State & Config Tables
+local State = {
+	isTerminated = false,
+	seatedFlingEnabled = false,
+	flingSwimAnimEnabled = false,
+	limbCollisionBoostEnabled = false,
+	autoEquipWeaponEnabled = false,
+	autoFireFlingEnabled = false,
+	selectedWeaponName = "",
+	flingFreecamEnabled = false,
+	flingControlEnabled = false,
+	flingSpinSpeed = 85,
+	flingLaunchSpeed = 145,
+	flingStandUpDelay = 0.22,
+	flingSteerWeight = 1,
+	flingAimAssist = false,
+	flingLeanMode = "Up",
+	flingLeanAmount = 1.0,
+	pausedScreenEnabled = true,
+	noTextureEnabled = false,
+	noTextureClickStep = 0,
+	lastNoTextureClickTime = 0,
+	noFogEnabled = false,
+	fullBrightEnabled = false,
+	humEspEnabled = false,
+	espIgnoreAnchoredEnabled = true,
+	targetNearestEnabled = false,
+	movementPredictorEnabled = false,
+	pingHitboxPredictorEnabled = false,
+	adaptiveNetSpeedPredictorEnabled = false,
+	autoIgnoreAnchoredEnabled = false,
+	autoIgnoreNoCollisionEnabled = false,
+	FlingActive = false,
+	flingStandbyActive = false,
+	flingSweepingTarget = false,
+	flingRunToken = 0,
+	cachedSelfWeightKg = 0,
+	activeTargetTag = "",
+	antiAfkEnabled = false,
+	autoRejoinEnabled = true,
+	removeAdsEnabled = true,
+	removeBlurEnabled = true,
+	forceThirdPersonNoclipCamEnabled = false
+}
+
+local FlingConfig = {
+	NormalExtentThreshold = 7.0,
+	FreecamMoveSpeed = 52,
+	FreecamBoostMultiplier = 2.4,
+	FreecamLookSensitivity = 0.0045,
+	CtrlBurstDuration = 0.32,
+	CtrlCooldown = 0.28,
+	CtrlJumpTriggerWindow = 0.65,
+	CtrlBumpRadius = 12,
+	MaxTargetFlingSeconds = 1.05,
+	StallBailAfterTicks = 8,
+	StallMinSpeedDelta = 18,
+	TargetSwitchCooldown = 0.9,
+	LeadTimeSeconds = 0.14,
+	LinearImpulseSpeed = 1.6e7,
+	AngularImpulseSpeed = 2.4e8
+}
+
+local Connections = {}
+local UI = {}
+local Fn = {}
+local SelectedTargets = {}
+local TargetCheckboxes = {}
+local espCache = {}
+local statLabels = {}
+local modelScanCache = setmetatable({}, { __mode = "k" })
+local trackedHumanoids = {}
+local recentlyFlingedUntil = {}
+local savedLimbItemCanCollide = setmetatable({}, { __mode = "k" })
+
+local function trackConnection(conn)
+	if typeof(conn) == "RBXScriptConnection" then
+		table.insert(Connections, conn)
+	end
+	return conn
+end
+
+env.OldPos = nil
+env.FPDH = (pcall(function() return Workspace.FallenPartsDestroyHeight end) and Workspace.FallenPartsDestroyHeight) or -500
+
+-- Zero Gravity only while Freecam is enabled (not during OmniFling)
+do
+	local initialGravity = (pcall(function() return Workspace.Gravity end) and Workspace.Gravity) or 196.2
+	local zeroGravState = {
+		active = false,
+		savedGravity = initialGravity
+	}
+
+	local function shouldZeroGravity()
+		return not State.isTerminated and (State.flingFreecamEnabled == true)
+	end
+
+	Fn.syncFlingFreecamGravity = function()
+		if shouldZeroGravity() then
+			if not zeroGravState.active then
+				local ok, curGrav = pcall(function() return Workspace.Gravity end)
+				if ok and isFiniteNumber(curGrav) and curGrav > 0 then
+					zeroGravState.savedGravity = curGrav
+				end
+				zeroGravState.active = true
+			end
+			pcall(function()
+				if Workspace.Gravity ~= 0 then
+					Workspace.Gravity = 0
+				end
+			end)
+		elseif zeroGravState.active then
+			zeroGravState.active = false
+			local restoreVal = isFiniteNumber(zeroGravState.savedGravity) and zeroGravState.savedGravity or initialGravity
+			pcall(function()
+				Workspace.Gravity = restoreVal
+			end)
+		end
+	end
+
+	trackConnection(RunService.RenderStepped:Connect(function()
+		if State.isTerminated and not zeroGravState.active then return end
+		if Fn.syncFlingFreecamGravity then
+			pcall(Fn.syncFlingFreecamGravity)
+		end
+	end))
+end
+
+local FlingLeanModes = { "Up", "Forward", "Both" }
+
+-- White, Grey & Black + Neon Theme Palette
+local Theme = {
+	BgDark = Color3.fromRGB(16, 16, 18),
+	BgPanel = Color3.fromRGB(28, 28, 32),
+	BgCard = Color3.fromRGB(40, 40, 46),
+	BgButton = Color3.fromRGB(36, 36, 42),
+	BgActive = Color3.fromRGB(0, 145, 185),
+	BgDanger = Color3.fromRGB(195, 38, 98),
+	StrokeSubtle = Color3.fromRGB(95, 115, 125),
+	StrokeBright = Color3.fromRGB(0, 245, 255),
+	TextWhite = Color3.fromRGB(245, 249, 252),
+	TextSilver = Color3.fromRGB(195, 210, 220),
+	TextMuted = Color3.fromRGB(135, 148, 158),
+	AccentSilver = Color3.fromRGB(0, 235, 255),
+	PlayerOutline = Color3.fromRGB(0, 245, 255),
+	PlayerFill = Color3.fromRGB(0, 175, 210),
+	PlayerText = Color3.fromRGB(160, 250, 255),
+	NpcOutline = Color3.fromRGB(255, 70, 155),
+	NpcFill = Color3.fromRGB(190, 45, 115),
+	NpcText = Color3.fromRGB(255, 170, 210),
+	NpcStroke = Color3.fromRGB(12, 12, 14)
+}
+
+local function setToggleButtonVisual(btn, isOn, onText, offText, onTextColor, offTextColor)
+	if not btn then return end
+	btn.Text = isOn and onText or offText
+	btn.TextColor3 = isOn and (onTextColor or Theme.TextWhite) or (offTextColor or Theme.TextSilver)
+	btn.BackgroundColor3 = isOn and Theme.BgActive or Theme.BgButton
+end
+
+local function isAnyPredictorActive()
+	return State.pingHitboxPredictorEnabled or State.adaptiveNetSpeedPredictorEnabled
+end
+
+local function getEspPaletteForModel(model)
+	local plr = Players:GetPlayerFromCharacter(model)
+	if plr then
+		local outlineCol = Theme.PlayerOutline
+		local team = plr.Team
+		if team and typeof(team.TeamColor) == "BrickColor" then
+			local tc = team.TeamColor.Color
+			if typeof(tc) == "Color3" then
+				outlineCol = tc:Lerp(Theme.PlayerOutline, 0.35)
+			end
+		end
+		local fillCol = outlineCol:Lerp(Color3.fromRGB(20, 28, 36), 0.5)
+		local textCol = outlineCol:Lerp(Color3.new(1, 1, 1), 0.25)
+		return outlineCol, fillCol, textCol, Theme.NpcStroke
+	end
+	return Theme.NpcOutline, Theme.NpcFill, Theme.NpcText, Theme.NpcStroke
+end
+
+local originalLighting = {
+	Brightness = (pcall(function() return Lighting.Brightness end) and Lighting.Brightness) or 1,
+	ClockTime = (pcall(function() return Lighting.ClockTime end) and Lighting.ClockTime) or 14,
+	FogEnd = (pcall(function() return Lighting.FogEnd end) and Lighting.FogEnd) or 100000,
+	FogStart = (pcall(function() return Lighting.FogStart end) and Lighting.FogStart) or 0,
+	GlobalShadows = (pcall(function() return Lighting.GlobalShadows end) and Lighting.GlobalShadows) or true,
+	OutdoorAmbient = (pcall(function() return Lighting.OutdoorAmbient end) and Lighting.OutdoorAmbient) or Color3.fromRGB(128, 128, 128)
+}
+
+local function getActiveFov()
+	local cam = getActiveCamera()
+	if cam then
+		local ok, fov = pcall(function() return cam.FieldOfView end)
+		if ok and isFiniteNumber(fov) then
+			return fov
+		end
+	end
+	return 70
+end
+
+local originalCameraSettings = {
+	CameraMode = (pcall(function() return LocalPlayer.CameraMode end) and LocalPlayer.CameraMode) or Enum.CameraMode.Classic,
+	CameraMaxZoomDistance = (pcall(function() return LocalPlayer.CameraMaxZoomDistance end) and LocalPlayer.CameraMaxZoomDistance) or 128,
+	CameraMinZoomDistance = (pcall(function() return LocalPlayer.CameraMinZoomDistance end) and LocalPlayer.CameraMinZoomDistance) or 0.5,
+	DevCameraOcclusionMode = (pcall(function() return LocalPlayer.DevCameraOcclusionMode end) and LocalPlayer.DevCameraOcclusionMode) or Enum.DevCameraOcclusionMode.Zoom,
+	FieldOfView = getActiveFov()
+}
+
+local function notify(title, text, duration)
+	if State.isTerminated then return end
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {
+			Title = title,
+			Text = text,
+			Duration = duration or 2
+		})
+	end)
+end
+
+local function getCharacterRoot(char)
+	if not char then return nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return (hum and hum.RootPart)
+		or char:FindFirstChild("HumanoidRootPart")
+		or char:FindFirstChild("Torso")
+		or char:FindFirstChild("UpperTorso")
+		or char.PrimaryPart
+		or char:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- Vehicle / Seated Fling Helpers
+local function getSeatedVehicleParts(char, hum)
+	local seat = hum and hum.SeatPart
+	if not seat or not seat:IsA("BasePart") or not seat.Parent then
+		return nil, nil
+	end
+	local vehicleModel = seat:FindFirstAncestorOfClass("Model")
+	local driveRoot = nil
+	pcall(function()
+		driveRoot = seat.AssemblyRootPart or (vehicleModel and vehicleModel.PrimaryPart) or seat
+	end)
+	if not driveRoot or not driveRoot:IsA("BasePart") or driveRoot.Anchored then
+		driveRoot = (not seat.Anchored and seat) or nil
+	end
+	return seat, driveRoot
+end
+
+local function getFlingDriveRoot(char, hum)
+	if State.seatedFlingEnabled then
+		local _, vehicleRoot = getSeatedVehicleParts(char, hum)
+		if vehicleRoot then
+			return vehicleRoot, true
+		end
+	end
+	return (hum and hum.RootPart) or getCharacterRoot(char), false
+end
+
+local function applyAssemblyCfAndFlingVelocity(char, hum, targetCf)
+	local driveRoot, isVehicleDrive = getFlingDriveRoot(char, hum)
+	if not driveRoot or not driveRoot:IsA("BasePart") then return end
+
+	local linVel = Vector3.new(
+		FlingConfig.LinearImpulseSpeed,
+		FlingConfig.LinearImpulseSpeed * 1.4,
+		-FlingConfig.LinearImpulseSpeed
+	)
+	local angVel = Vector3.new(
+		FlingConfig.AngularImpulseSpeed,
+		FlingConfig.AngularImpulseSpeed * 1.25,
+		FlingConfig.AngularImpulseSpeed
+	)
+
+	pcall(function()
+		if isVehicleDrive then
+			local seat = hum and hum.SeatPart
+			if seat and seat:IsA("BasePart") and seat ~= driveRoot then
+				local relCf = driveRoot.CFrame:ToObjectSpace(seat.CFrame)
+				driveRoot.CFrame = targetCf
+				seat.CFrame = targetCf * relCf
+			else
+				driveRoot.CFrame = targetCf
+			end
+		else
+			driveRoot.CFrame = targetCf
+			if char and char.PrimaryPart then
+				char:SetPrimaryPartCFrame(targetCf)
+			end
+		end
+
+		driveRoot.AssemblyLinearVelocity = linVel
+		driveRoot.AssemblyAngularVelocity = angVel
+		driveRoot.Velocity = linVel
+		driveRoot.RotVelocity = angVel
+	end)
+end
+
+-- Fling Swim State & Swimming Animation Controller
+do
+	local swimAnimState = {
+		active = false,
+		savedJointC0 = setmetatable({}, { __mode = "k" })
+	}
+
+	local function shouldRunFlingSwim()
+		return State.flingSwimAnimEnabled
+			and State.FlingActive
+			and State.flingSweepingTarget
+			and not State.isTerminated
+	end
+
+	local function getOrCacheJoint(char, names)
+		if not char then return nil end
+		for _, name in ipairs(names) do
+			local joint = char:FindFirstChild(name, true)
+			if joint and (joint:IsA("Motor6D") or joint:IsA("Weld")) then
+				if swimAnimState.savedJointC0[joint] == nil then
+					swimAnimState.savedJointC0[joint] = joint.C0
+				end
+				return joint
+			end
+		end
+		return nil
+	end
+
+	local function restoreSwimJoints()
+		for joint, origC0 in pairs(swimAnimState.savedJointC0) do
+			if typeof(joint) == "Instance" and joint.Parent then
+				pcall(function()
+					joint.C0 = origC0
+				end)
+			end
+			swimAnimState.savedJointC0[joint] = nil
+		end
+	end
+
+	local function enterSwimState(hum)
+		if not hum or not hum.Parent then return end
+		if State.seatedFlingEnabled and hum.SeatPart then return end
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, true)
+			hum:ChangeState(Enum.HumanoidStateType.Swimming)
+		end)
+	end
+
+	local function stepSwimAnimation(char, hum, now)
+		if not char or not char.Parent then return end
+		enterSwimState(hum)
+
+		local phase = now * 13.5
+		local strokeA = math.sin(phase)
+		local strokeB = math.sin(phase + math.pi)
+		local kick = math.sin(phase * 1.5)
+		local bodyPitch = math.rad(-28 + (strokeA * 7))
+
+		local rootJoint = getOrCacheJoint(char, { "RootJoint", "Root" })
+		local neckJoint = getOrCacheJoint(char, { "Neck" })
+		local lShoulder = getOrCacheJoint(char, { "Left Shoulder", "LeftShoulder" })
+		local rShoulder = getOrCacheJoint(char, { "Right Shoulder", "RightShoulder" })
+		local lHip = getOrCacheJoint(char, { "Left Hip", "LeftHip" })
+		local rHip = getOrCacheJoint(char, { "Right Hip", "RightHip" })
+
+		local function applyOffset(joint, deltaCf)
+			if not joint or not joint.Parent then return end
+			local base = swimAnimState.savedJointC0[joint]
+			if base then
+				pcall(function()
+					joint.C0 = base * deltaCf
+				end)
+			end
+		end
+
+		applyOffset(rootJoint, CFrame.Angles(bodyPitch, strokeA * 0.14, strokeB * 0.08))
+		applyOffset(neckJoint, CFrame.Angles(-bodyPitch * 0.65, strokeB * 0.12, 0))
+		applyOffset(lShoulder, CFrame.Angles(math.rad(-75) + (strokeA * 1.15), 0, math.rad(18) + (strokeA * 0.25)))
+		applyOffset(rShoulder, CFrame.Angles(math.rad(-75) + (strokeB * 1.15), 0, math.rad(-18) - (strokeB * 0.25)))
+		applyOffset(lHip, CFrame.Angles(kick * 0.45, 0, 0))
+		applyOffset(rHip, CFrame.Angles(-kick * 0.45, 0, 0))
+	end
+
+	Fn.syncFlingSwimStateAndAnim = function()
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+		if shouldRunFlingSwim() and char and hum and hum.Parent then
+			if not swimAnimState.active then
+				swimAnimState.active = true
+				enterSwimState(hum)
+			end
+			stepSwimAnimation(char, hum, os.clock())
+		elseif swimAnimState.active then
+			swimAnimState.active = false
+			restoreSwimJoints()
+		end
+	end
+
+	trackConnection(RunService.RenderStepped:Connect(function()
+		if State.isTerminated then return end
+		if Fn.syncFlingSwimStateAndAnim then
+			pcall(Fn.syncFlingSwimStateAndAnim)
+		end
+	end))
+end
+
+-- OmniFling Target Camera Subject Helpers
+local function resolveTargetCameraSubject(targetModel, targetHumanoid)
+	if not targetModel or not targetModel.Parent then return nil end
+	local hum = targetHumanoid or targetModel:FindFirstChildOfClass("Humanoid")
+	local rootPart = (hum and hum.RootPart) or getCharacterRoot(targetModel)
+	local head = targetModel:FindFirstChild("Head")
+	local accessory = targetModel:FindFirstChildOfClass("Accessory")
+	local handle = accessory and accessory:FindFirstChild("Handle")
+
+	if head then
+		return head
+	elseif handle then
+		return handle
+	elseif hum then
+		return hum
+	end
+	return rootPart
+end
+
+local function lockCameraToOmniFlingTarget(targetModel, targetHumanoid, freecamEnabled)
+	if freecamEnabled then return end
+	local cam = getActiveCamera()
+	if not cam then return end
+	local subject = resolveTargetCameraSubject(targetModel, targetHumanoid)
+	if subject then
+		pcall(function()
+			cam.CameraSubject = subject
+		end)
+	end
+end
+
+local function restoreCameraToLocalHumanoid(freecamEnabled)
+	if freecamEnabled then return end
+	local cam = getActiveCamera()
+	if not cam then return end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Parent then
+		pcall(function()
+			cam.CameraSubject = hum
+		end)
+	end
+end
+
+local function zeroCharacterAssemblyMotion(char)
+	if not char then return end
+	for _, obj in ipairs(char:GetDescendants()) do
+		if obj:IsA("BasePart") and not obj.Anchored then
+			pcall(function()
+				obj.AssemblyLinearVelocity = Vector3.zero
+				obj.AssemblyAngularVelocity = Vector3.zero
+				obj.Velocity = Vector3.zero
+				obj.RotVelocity = Vector3.zero
+			end)
+		end
+	end
+end
+
+local function isLimbOrHeldItemPart(part, charModel)
+	if not part or not part:IsA("BasePart") or not charModel then return false end
+	if not part:IsDescendantOf(charModel) then return false end
+	if part.Name == "HumanoidRootPart" then return false end
+	if part:FindFirstAncestorOfClass("Tool") or part:FindFirstAncestorOfClass("Accessory") then
+		return true
+	end
+	local lower = part.Name:lower()
+	return string.find(lower, "arm", 1, true) ~= nil
+		or string.find(lower, "leg", 1, true) ~= nil
+		or string.find(lower, "hand", 1, true) ~= nil
+		or string.find(lower, "foot", 1, true) ~= nil
+		or string.find(lower, "torso", 1, true) ~= nil
+		or string.find(lower, "head", 1, true) ~= nil
+end
+
+local function applyLimbAndHeldItemCollision()
+	local char = LocalPlayer.Character
+	if not char then return end
+	for _, obj in ipairs(char:GetDescendants()) do
+		if isLimbOrHeldItemPart(obj, char) then
+			if savedLimbItemCanCollide[obj] == nil then
+				savedLimbItemCanCollide[obj] = obj.CanCollide
+			end
+			pcall(function()
+				obj.CanCollide = true
+			end)
+		end
+	end
+end
+
+local function restoreLimbAndHeldItemCollision()
+	for part, prevCollide in pairs(savedLimbItemCanCollide) do
+		if typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then
+			pcall(function()
+				part.CanCollide = prevCollide
+			end)
+		end
+		savedLimbItemCanCollide[part] = nil
+	end
+end
+
+local function inspectModelAssembly(charModel)
+	if not charModel or not charModel.Parent then
+		return nil
+	end
+	local now = os.clock()
+	local entry = modelScanCache[charModel]
+	if entry and (now - entry.ts) < 0.25 then
+		return entry
+	end
+
+	local baseParts = {}
+	local unanchoredParts = {}
+	local anchoredCount = 0
+	local collidableCount = 0
+	local hasSeatWeld = false
+	local minX, minY, minZ = math.huge, math.huge, math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+
+	pcall(function()
+		for _, obj in ipairs(charModel:GetDescendants()) do
+			if obj:IsA("BasePart") then
+				table.insert(baseParts, obj)
+				if obj.Anchored then
+					anchoredCount = anchoredCount + 1
+				else
+					table.insert(unanchoredParts, obj)
+				end
+				if obj.CanCollide then
+					collidableCount = collidableCount + 1
+				end
+				local p = obj.Position
+				local hs = obj.Size * 0.5
+				minX = math.min(minX, p.X - hs.X)
+				minY = math.min(minY, p.Y - hs.Y)
+				minZ = math.min(minZ, p.Z - hs.Z)
+				maxX = math.max(maxX, p.X + hs.X)
+				maxY = math.max(maxY, p.Y + hs.Y)
+				maxZ = math.max(maxZ, p.Z + hs.Z)
+			elseif obj:IsA("WeldConstraint") or obj:IsA("Weld") or obj:IsA("Motor6D") then
+				local p0, p1 = obj.Part0, obj.Part1
+				if p0 and p1 then
+					local other = (charModel:IsAncestorOf(p0) and not charModel:IsAncestorOf(p1) and p1)
+						or (charModel:IsAncestorOf(p1) and not charModel:IsAncestorOf(p0) and p0)
+						or nil
+					if other and other:IsA("BasePart") and other.Anchored then
+						hasSeatWeld = true
+					end
+				end
+			end
+		end
+	end)
+
+	local boundsSize = (maxX > minX) and Vector3.new(maxX - minX, maxY - minY, maxZ - minZ) or nil
+
+	entry = {
+		ts = now,
+		baseParts = baseParts,
+		unanchoredParts = unanchoredParts,
+		totalParts = #baseParts,
+		anchoredCount = anchoredCount,
+		collidableCount = collidableCount,
+		hasSeatWeld = hasSeatWeld,
+		boundsSize = boundsSize
+	}
+	modelScanCache[charModel] = entry
+	return entry
+end
+
+local function registerHumanoidModel(hum)
+	if not hum or not hum:IsA("Humanoid") then return end
+	local model = hum.Parent
+	if not model or not model:IsA("Model") then return end
+	if isSelfCharacter(model, hum) then return end
+	trackedHumanoids[model] = hum
+end
+
+local function unregisterHumanoidModel(hum)
+	if not hum then return end
+	for model, h in pairs(trackedHumanoids) do
+		if h == hum or not model.Parent then
+			trackedHumanoids[model] = nil
+		end
+	end
+end
+
+local function cycleSelectedFlingWeapon()
+	local character = LocalPlayer.Character
+	local tools = {}
+	if character then
+		for _, child in ipairs(character:GetChildren()) do
+			if child:IsA("Tool") then table.insert(tools, child) end
+		end
+	end
+	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, child in ipairs(bp:GetChildren()) do
+			if child:IsA("Tool") then table.insert(tools, child) end
+		end
+	end
+	if #tools == 0 then
+		State.selectedWeaponName = ""
+		if UI.selectFlingWeaponBtn then
+			UI.selectFlingWeaponBtn.Text = "OmniFling Weapon: None Found"
+		end
+		return
+	end
+	local curIdx = 0
+	for i, tool in ipairs(tools) do
+		if tool.Name == State.selectedWeaponName then
+			curIdx = i
+			break
+		end
+	end
+	local nextTool = tools[(curIdx % #tools) + 1]
+	State.selectedWeaponName = nextTool.Name
+	if UI.selectFlingWeaponBtn then
+		UI.selectFlingWeaponBtn.Text = "OmniFling Weapon: " .. nextTool.Name
+	end
+end
+
+local function syncLimbCollisionUI()
+	setToggleButtonVisual(
+		UI.limbCollisionBtn,
+		State.limbCollisionBoostEnabled,
+		"Limb + Held Item Collision: ON",
+		"Limb + Held Item Collision: OFF",
+		Theme.TextWhite,
+		Theme.TextSilver
+	)
+end
+
+-- UI Helper Functions
+local function addCorner(parent, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 4)
+	c.Parent = parent
+	return c
+end
+
+local function addStroke(parent, thickness, color, transparency)
+	local s = Instance.new("UIStroke")
+	s.Thickness = thickness or 1.2
+	s.Color = color or Theme.StrokeSubtle
+	s.Transparency = transparency or 0.5
+	s.Parent = parent
+	return s
+end
+
+local function createButton(parent, text, color, order, initialBgColor)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 32)
+	btn.BackgroundColor3 = initialBgColor or Theme.BgButton
+	btn.BackgroundTransparency = 0.08
+	btn.BorderSizePixel = 0
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextColor3 = color or Theme.TextWhite
+	btn.TextSize = 12
+	btn.Text = text
+	btn.LayoutOrder = order
+	btn.Parent = parent
+	addCorner(btn, 4)
+	addStroke(btn, 1, Theme.StrokeSubtle, 0.65)
+	return btn
+end
+
+local function createParamRow(parent, labelText, defaultVal, order)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 32)
+	row.BackgroundColor3 = Theme.BgPanel
+	row.BackgroundTransparency = 0.12
+	row.BorderSizePixel = 0
+	row.LayoutOrder = order
+	row.Parent = parent
+	addCorner(row, 4)
+	addStroke(row, 1, Theme.StrokeSubtle, 0.65)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.62, -8, 1, 0)
+	lbl.Position = UDim2.new(0, 8, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamSemibold
+	lbl.Text = labelText
+	lbl.TextColor3 = Theme.TextSilver
+	lbl.TextSize = 11
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0, 86, 0, 24)
+	box.Position = UDim2.new(1, -94, 0.5, -12)
+	box.BackgroundColor3 = Theme.BgCard
+	box.BorderSizePixel = 0
+	box.Font = Enum.Font.GothamBold
+	box.Text = tostring(defaultVal)
+	box.TextColor3 = Theme.TextWhite
+	box.TextSize = 11
+	box.ClearTextOnFocus = false
+	box.Parent = row
+	addCorner(box, 4)
+	addStroke(box, 1, Theme.StrokeSubtle, 0.5)
+
+	return box
+end
+
+-- Main ScreenGui & Compact Overlay Window Setup
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "KhilasksGui"
+screenGui.ResetOnSpawn = false
+screenGui.Enabled = true
+pcall(function() screenGui.IgnoreGuiInset = true end)
+pcall(function() screenGui.DisplayOrder = 2147483647 end)
+pcall(function() screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling end)
+screenGui.Parent = guiParent
+UI.screenGui = screenGui
+
+local openButton = Instance.new("TextButton")
+openButton.Name = "OpenButton"
+openButton.Size = UDim2.new(0, 175, 0, 32)
+openButton.Position = UDim2.new(0.5, -87, 0, 28)
+openButton.BackgroundColor3 = Theme.BgDark
+openButton.BackgroundTransparency = 0.08
+openButton.BorderSizePixel = 0
+openButton.Font = Enum.Font.GothamBold
+openButton.Text = "Open Khilasks UI"
+openButton.TextColor3 = Theme.TextWhite
+openButton.TextSize = 12
+openButton.Visible = false
+openButton.ZIndex = 200
+openButton.Parent = screenGui
+addCorner(openButton, 5)
+addStroke(openButton, 1.2, Theme.StrokeBright, 0.4)
+UI.openButton = openButton
+
+local mainWindow = Instance.new("Frame")
+mainWindow.Name = "MainWindow"
+mainWindow.Size = UDim2.new(0, 440, 0, 470)
+mainWindow.Position = UDim2.new(0.5, -220, 0.5, -235)
+mainWindow.BackgroundColor3 = Theme.BgDark
+mainWindow.BackgroundTransparency = 0.08
+mainWindow.BorderSizePixel = 0
+mainWindow.ZIndex = 10
+mainWindow.Parent = screenGui
+addCorner(mainWindow, 6)
+addStroke(mainWindow, 1.4, Theme.StrokeBright, 0.35)
+UI.mainWindow = mainWindow
+
+local mainUiScale = Instance.new("UIScale")
+mainUiScale.Scale = 1
+mainUiScale.Parent = mainWindow
+
+local function syncResponsiveUiScale()
+	local cam = getActiveCamera()
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local minSide = math.min(vp.X, vp.Y)
+	local targetScale = 1
+	if minSide > 0 and minSide < 520 then
+		targetScale = math.clamp(minSide / 520, 0.68, 1.0)
+	end
+	mainUiScale.Scale = targetScale
+end
+
+local function enforceOverlayLayering()
+	if State.isTerminated or not screenGui then return end
+	pcall(function()
+		local desiredParent = getGuiParent()
+		if desiredParent and screenGui.Parent ~= desiredParent then
+			screenGui.Parent = desiredParent
+		end
+		screenGui.Enabled = true
+		screenGui.IgnoreGuiInset = true
+		screenGui.DisplayOrder = 2147483647
+		syncResponsiveUiScale()
+		if openButton then
+			openButton.ZIndex = 200
+		end
+	end)
+end
+
+enforceOverlayLayering()
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 30)
+topBar.BackgroundColor3 = Theme.BgPanel
+topBar.BackgroundTransparency = 0.08
+topBar.BorderSizePixel = 0
+topBar.Parent = mainWindow
+addCorner(topBar, 5)
+
+do
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -185, 1, 0)
+	titleLabel.Position = UDim2.new(0, 10, 0, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.Text = "Khilasks Main (Neon)"
+	titleLabel.TextColor3 = Theme.TextWhite
+	titleLabel.TextSize = 12
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.Parent = topBar
+
+	UI.topBarFpsLabel = Instance.new("TextLabel")
+	UI.topBarFpsLabel.Size = UDim2.new(0, 75, 1, 0)
+	UI.topBarFpsLabel.Position = UDim2.new(1, -138, 0, 0)
+	UI.topBarFpsLabel.BackgroundTransparency = 1
+	UI.topBarFpsLabel.Font = Enum.Font.GothamBold
+	UI.topBarFpsLabel.Text = "FPS: 60"
+	UI.topBarFpsLabel.TextColor3 = Theme.AccentSilver
+	UI.topBarFpsLabel.TextSize = 11
+	UI.topBarFpsLabel.TextXAlignment = Enum.TextXAlignment.Right
+	UI.topBarFpsLabel.Parent = topBar
+
+	local buttonHolder = Instance.new("Frame")
+	buttonHolder.Size = UDim2.new(0, 56, 1, 0)
+	buttonHolder.Position = UDim2.new(1, -60, 0, 0)
+	buttonHolder.BackgroundTransparency = 1
+	buttonHolder.Parent = topBar
+
+	UI.gearButton = Instance.new("TextButton")
+	UI.gearButton.Size = UDim2.new(0, 26, 1, 0)
+	UI.gearButton.BackgroundTransparency = 1
+	UI.gearButton.Font = Enum.Font.GothamBold
+	UI.gearButton.Text = "⚙"
+	UI.gearButton.TextColor3 = Theme.TextSilver
+	UI.gearButton.TextSize = 14
+	UI.gearButton.Parent = buttonHolder
+
+	UI.closeButton = Instance.new("TextButton")
+	UI.closeButton.Size = UDim2.new(0, 26, 1, 0)
+	UI.closeButton.Position = UDim2.new(0, 28, 0, 0)
+	UI.closeButton.BackgroundTransparency = 1
+	UI.closeButton.Font = Enum.Font.GothamBold
+	UI.closeButton.Text = "×"
+	UI.closeButton.TextColor3 = Theme.TextWhite
+	UI.closeButton.TextSize = 16
+	UI.closeButton.Parent = buttonHolder
+end
+
+local categoryBar = Instance.new("Frame")
+categoryBar.Name = "CategoryBar"
+categoryBar.Size = UDim2.new(1, -16, 0, 28)
+categoryBar.Position = UDim2.new(0, 8, 0, 35)
+categoryBar.BackgroundColor3 = Theme.BgPanel
+categoryBar.BackgroundTransparency = 0.12
+categoryBar.BorderSizePixel = 0
+categoryBar.Parent = mainWindow
+addCorner(categoryBar, 4)
+
+do
+	local catLayout = Instance.new("UIListLayout")
+	catLayout.FillDirection = Enum.FillDirection.Horizontal
+	catLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	catLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	catLayout.Padding = UDim.new(0, 3)
+	catLayout.Parent = categoryBar
+end
+
+local function createTabButton(name, order)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0.192, 0, 1, 0)
+	btn.BackgroundColor3 = Theme.BgButton
+	btn.BackgroundTransparency = 0.15
+	btn.BorderSizePixel = 0
+	btn.Font = Enum.Font.GothamBold
+	btn.Text = name
+	btn.TextColor3 = Theme.TextSilver
+	btn.TextSize = 9
+	btn.LayoutOrder = order
+	btn.Parent = categoryBar
+	addCorner(btn, 4)
+	return btn
+end
+
+local espTabBtn = createTabButton("ESP & Visuals", 1)
+local combatTabBtn = createTabButton("OmniFling", 2)
+local flingCtrlTabBtn = createTabButton("Fling Ctrl", 3)
+local statsTabBtn = createTabButton("Player Stats", 4)
+local notesTabBtn = createTabButton("Notes", 5)
+
+local function createTabContainer(name, canvasHeight)
+	local frame = Instance.new("ScrollingFrame")
+	frame.Name = name
+	frame.Size = UDim2.new(1, -16, 1, -72)
+	frame.Position = UDim2.new(0, 8, 0, 68)
+	frame.BackgroundTransparency = 1
+	frame.BorderSizePixel = 0
+	frame.CanvasSize = UDim2.new(0, 0, 0, canvasHeight or 640)
+	frame.ScrollBarThickness = 3
+	frame.ScrollBarImageColor3 = Theme.AccentSilver
+	frame.Visible = false
+	frame.Parent = mainWindow
+
+	local layout = Instance.new("UIListLayout")
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 7)
+	layout.Parent = frame
+	return frame
+end
+
+local espContainer = createTabContainer("ESPContainer", 260)
+local combatContainer = createTabContainer("CombatContainer", 845)
+local flingCtrlContainer = createTabContainer("FlingCtrlContainer", 360)
+local statsContainer = createTabContainer("StatsContainer", 320)
+local notesContainer = createTabContainer("NotesContainer", 420)
+local settingsContainer = createTabContainer("SettingsContainer", 400)
+
+espContainer.Visible = true
+espTabBtn.BackgroundColor3 = Theme.BgActive
+espTabBtn.TextColor3 = Theme.TextWhite
+
+-- Fling Ctrl Tab
+do
+	UI.flingCtrlToggleBtn = createButton(flingCtrlContainer, "OmniFling Bump + TripleJump Fling: OFF", Theme.TextWhite, 1)
+	UI.flingAimAssistBtn = createButton(flingCtrlContainer, "Target Bias Assist: OFF", Theme.TextSilver, 2)
+	UI.flingLeanModeBtn = createButton(flingCtrlContainer, "Lean Bias: UP", Theme.TextWhite, 3, Theme.BgActive)
+	UI.flingLeanAmountBox = createParamRow(flingCtrlContainer, "Lean Multiplier (0.1-3):", State.flingLeanAmount, 4)
+	UI.flingSpinBox = createParamRow(flingCtrlContainer, "Spin Angular Rate:", State.flingSpinSpeed, 5)
+	UI.flingLaunchBox = createParamRow(flingCtrlContainer, "Launch Boost Speed:", State.flingLaunchSpeed, 6)
+	UI.flingStandUpBox = createParamRow(flingCtrlContainer, "Stand-Up Delay (s):", State.flingStandUpDelay, 7)
+
+	local flingInfoCard = Instance.new("Frame")
+	flingInfoCard.Size = UDim2.new(1, 0, 0, 96)
+	flingInfoCard.BackgroundColor3 = Theme.BgPanel
+	flingInfoCard.BackgroundTransparency = 0.12
+	flingInfoCard.BorderSizePixel = 0
+	flingInfoCard.LayoutOrder = 8
+	flingInfoCard.Parent = flingCtrlContainer
+	addCorner(flingInfoCard, 4)
+	addStroke(flingInfoCard, 1, Theme.StrokeSubtle, 0.65)
+
+	local flingInfoLabel = Instance.new("TextLabel")
+	flingInfoLabel.Size = UDim2.new(1, -14, 1, -10)
+	flingInfoLabel.Position = UDim2.new(0, 7, 0, 5)
+	flingInfoLabel.BackgroundTransparency = 1
+	flingInfoLabel.Font = Enum.Font.GothamSemibold
+	flingInfoLabel.Text = "Fling Control triggers angular spin and launch boost on character bump or jump within range, and automatically yields while OmniFling is actively sweeping targets."
+	flingInfoLabel.TextColor3 = Theme.TextSilver
+	flingInfoLabel.TextSize = 10
+	flingInfoLabel.TextWrapped = true
+	flingInfoLabel.TextXAlignment = Enum.TextXAlignment.Left
+	flingInfoLabel.TextYAlignment = Enum.TextYAlignment.Top
+	flingInfoLabel.Parent = flingInfoCard
+end
+
+-- Notes Tab
+do
+	local notesCard = Instance.new("Frame")
+	notesCard.Name = "NotesCard"
+	notesCard.Size = UDim2.new(1, 0, 0, 380)
+	notesCard.BackgroundColor3 = Theme.BgPanel
+	notesCard.BackgroundTransparency = 0.12
+	notesCard.BorderSizePixel = 0
+	notesCard.LayoutOrder = 1
+	notesCard.Parent = notesContainer
+	addCorner(notesCard, 4)
+	addStroke(notesCard, 1, Theme.StrokeSubtle, 0.6)
+
+	local notesTitle = Instance.new("TextLabel")
+	notesTitle.Size = UDim2.new(1, -16, 0, 24)
+	notesTitle.Position = UDim2.new(0, 8, 0, 6)
+	notesTitle.BackgroundTransparency = 1
+	notesTitle.Font = Enum.Font.GothamBold
+	notesTitle.Text = "Khilasks Overlay Notes"
+	notesTitle.TextColor3 = Theme.TextWhite
+	notesTitle.TextSize = 12
+	notesTitle.TextXAlignment = Enum.TextXAlignment.Left
+	notesTitle.Parent = notesCard
+
+	local notesBody = Instance.new("TextLabel")
+	notesBody.Size = UDim2.new(1, -16, 1, -34)
+	notesBody.Position = UDim2.new(0, 8, 0, 30)
+	notesBody.BackgroundTransparency = 1
+	notesBody.Font = Enum.Font.GothamSemibold
+	notesBody.TextWrapped = true
+	notesBody.TextYAlignment = Enum.TextYAlignment.Top
+	notesBody.TextXAlignment = Enum.TextXAlignment.Left
+	notesBody.TextSize = 10
+	notesBody.TextColor3 = Theme.TextSilver
+	notesBody.Text = [[
+[KHILASKS OVERLAY NOTES]
+• Fling Swim State + Animation: Switches your character into Swimming state and drives a swimming stroke/kick pose while actively flinging targets.
+• Standby Hold When No Target: While OmniFling is enabled with no active target, holds your root anchored in place and unlocks automatically once a target is acquired.
+• Target Subject Camera Lock: While flinging in OmniFling (outside Freecam), CameraSubject tracks the active target (Head -> Handle -> Humanoid -> RootPart) and restores to your Humanoid on stop or target finish.
+• Mobile + WASD Freecam: Anchors your character in place (0 WalkSpeed, 0 JumpPower/JumpHeight) and lets you fly freely with WASD/arrows/E/Q/Space/Ctrl or mobile joystick + touch/right-drag look.
+• Seated Fling OmniFling: Keeps you seated in your vehicle/seat assembly while sweeping OmniFling targets.
+• Zero Gravity Mode: Sets Workspace.Gravity to 0 while Freecam is enabled and restores it automatically when Freecam is off.]]
+	notesBody.Parent = notesCard
+end
+
+local function triggerInstantRespawn()
+	if State.isTerminated then return end
+	if Fn.stopFlingController then pcall(Fn.stopFlingController) end
+	if Fn.stopFlingControl then pcall(Fn.stopFlingControl) end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function()
+			hum.Health = 0
+			hum:ChangeState(Enum.HumanoidStateType.Dead)
+		end)
+	end
+	if char then
+		pcall(function() char:BreakJoints() end)
+	end
+	pcall(function()
+		if typeof(LocalPlayer.LoadCharacter) == "function" then
+			LocalPlayer:LoadCharacter()
+		end
+	end)
+end
+
+-- Settings Tab
+UI.antiAfkBtn = createButton(settingsContainer, "Anti-AFK (Prevent Idle Kick): OFF", Theme.TextSilver, 1)
+UI.autoRejoinBtn = createButton(settingsContainer, "Auto-Rejoin on Disconnect: ON", Theme.TextWhite, 2, Theme.BgActive)
+UI.instantRespawnBtn = createButton(settingsContainer, "Instant Respawn Now", Theme.TextWhite, 3, Theme.BgActive)
+UI.removeAdsBtn = createButton(settingsContainer, "Hide Ad Billboards/Decals: ON", Theme.TextWhite, 4, Theme.BgActive)
+UI.removeBlurBtn = createButton(settingsContainer, "Disable Screen Blur Effects: ON", Theme.TextWhite, 5, Theme.BgActive)
+UI.debugButton = createButton(settingsContainer, "Rebuild ESP Target Cache", Theme.AccentSilver, 6)
+UI.resetCharButton = createButton(settingsContainer, "Respawn Character (3x Click)", Theme.TextWhite, 7, Theme.BgDanger)
+
+do
+	local resetClickCount = 0
+	local lastResetClickTime = 0
+	UI.resetCharButton.MouseButton1Click:Connect(function()
+		local currentTime = tick()
+		if currentTime - lastResetClickTime > 1 then resetClickCount = 0 end
+		lastResetClickTime = currentTime
+		resetClickCount = resetClickCount + 1
+		local currentClickId = resetClickCount
+
+		task.delay(1, function()
+			if resetClickCount == currentClickId and resetClickCount < 3 then
+				resetClickCount = 0
+				UI.resetCharButton.Text = "Respawn Character (3x Click)"
+				UI.resetCharButton.TextColor3 = Theme.TextWhite
+				UI.resetCharButton.BackgroundColor3 = Theme.BgDanger
+			end
+		end)
+
+		if resetClickCount == 1 then
+			UI.resetCharButton.Text = "Click again to confirm (1/3)"
+		elseif resetClickCount == 2 then
+			UI.resetCharButton.Text = "Click once more to respawn (2/3)"
+		elseif resetClickCount >= 3 then
+			UI.resetCharButton.Text = "Respawning..."
+			UI.resetCharButton.TextColor3 = Theme.TextWhite
+			UI.resetCharButton.BackgroundColor3 = Theme.BgActive
+			task.spawn(function()
+				task.wait(0.2)
+				triggerInstantRespawn()
+				notify("Khilasks Respawn", "Instant respawn triggered.", 2)
+				task.wait(1.5)
+				resetClickCount = 0
+				UI.resetCharButton.Text = "Respawn Character (3x Click)"
+				UI.resetCharButton.TextColor3 = Theme.TextWhite
+				UI.resetCharButton.BackgroundColor3 = Theme.BgDanger
+			end)
+		end
+	end)
+end
+
+UI.killScriptButton = createButton(settingsContainer, "Unload Khilasks & Clean UI (10x Click)", Theme.TextWhite, 8, Theme.BgDanger)
+
+local function terminateScript()
+	if State.isTerminated then return end
+	State.isTerminated = true
+	State.flingStandbyActive = false
+	State.flingSweepingTarget = false
+	State.flingSwimAnimEnabled = false
+	State.flingFreecamEnabled = false
+	State.flingControlEnabled = false
+	State.FlingActive = false
+	State.forceThirdPersonNoclipCamEnabled = false
+	State.pingHitboxPredictorEnabled = false
+	State.adaptiveNetSpeedPredictorEnabled = false
+	predictor:SetEnabled(false)
+	predictor:SetAdaptiveNetSpeedEnabled(false)
+	predictor:ClearAll()
+	State.limbCollisionBoostEnabled = false
+	restoreLimbAndHeldItemCollision()
+
+	if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+	if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+	if Fn.syncOmniFlingStandbyHold then pcall(Fn.syncOmniFlingStandbyHold) end
+	if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+	if Fn.stopFlingController then pcall(Fn.stopFlingController) end
+	if Fn.stopFlingControl then pcall(Fn.stopFlingControl) end
+	if Fn.syncFlingCameraMode then pcall(Fn.syncFlingCameraMode) end
+	if Fn.stopSettingsUtilities then pcall(Fn.stopSettingsUtilities) end
+
+	State.seatedFlingEnabled = false
+	State.humEspEnabled = false
+
+	for _, conn in pairs(Connections) do
+		if typeof(conn) == "RBXScriptConnection" then
+			pcall(function() conn:Disconnect() end)
+		end
+	end
+	table.clear(Connections)
+
+	for model, data in pairs(espCache) do
+		if data then
+			if data.Folder then pcall(function() data.Folder:Destroy() end) end
+			if data.Highlight then pcall(function() data.Highlight:Destroy() end) end
+		end
+		espCache[model] = nil
+	end
+
+	table.clear(trackedHumanoids)
+	table.clear(recentlyFlingedUntil)
+
+	pcall(function()
+		Lighting.Brightness = originalLighting.Brightness
+		Lighting.ClockTime = originalLighting.ClockTime
+		Lighting.FogEnd = originalLighting.FogEnd
+		Lighting.FogStart = originalLighting.FogStart
+		Lighting.GlobalShadows = originalLighting.GlobalShadows
+		Lighting.OutdoorAmbient = originalLighting.OutdoorAmbient
+	end)
+
+	pcall(function()
+		LocalPlayer.CameraMaxZoomDistance = originalCameraSettings.CameraMaxZoomDistance
+		LocalPlayer.CameraMinZoomDistance = originalCameraSettings.CameraMinZoomDistance
+		LocalPlayer.CameraMode = originalCameraSettings.CameraMode
+		LocalPlayer.DevCameraOcclusionMode = originalCameraSettings.DevCameraOcclusionMode
+		local cam = getActiveCamera()
+		if cam then
+			cam.CameraType = Enum.CameraType.Custom
+			cam.CameraSubject = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			cam.FieldOfView = originalCameraSettings.FieldOfView
+		end
+	end)
+
+	pcall(function()
+		RunService:Set3dRenderingEnabled(true)
+	end)
+
+	pcall(function()
+		Workspace.FallenPartsDestroyHeight = env.FPDH
+	end)
+
+	pcall(function()
+		if screenGui then screenGui:Destroy() end
+	end)
+
+	destroyAllExistingGuis()
+
+	if env.KhilasksInstance and env.KhilasksInstance.Id == State then env.KhilasksInstance = nil end
+	if env.OmniFling and env.OmniFling.Id == State then env.OmniFling = nil end
+	if env.KhilasksFling and env.KhilasksFling.Id == State then env.KhilasksFling = nil end
+end
+
+env.KhilasksInstance = {
+	Id = State,
+	Terminate = terminateScript
+}
+
+do
+	local killClickCount = 0
+	local lastKillClickTime = 0
+
+	UI.killScriptButton.MouseButton1Click:Connect(function()
+		local currentTime = tick()
+		if currentTime - lastKillClickTime > 0.8 then killClickCount = 0 end
+		lastKillClickTime = currentTime
+		killClickCount = killClickCount + 1
+		local currentKillId = killClickCount
+
+		task.delay(0.8, function()
+			if killClickCount == currentKillId and killClickCount < 10 then
+				killClickCount = 0
+				UI.killScriptButton.Text = "Unload Khilasks & Clean UI (10x Click)"
+				UI.killScriptButton.TextColor3 = Theme.TextWhite
+				UI.killScriptButton.BackgroundColor3 = Theme.BgDanger
+			end
+		end)
+
+		if killClickCount < 10 then
+			UI.killScriptButton.Text = string.format("Click to Unload (%d/10)", killClickCount)
+			UI.killScriptButton.TextColor3 = Theme.TextWhite
+			UI.killScriptButton.BackgroundColor3 = Theme.BgActive
+		else
+			UI.killScriptButton.Text = "Unloading..."
+			UI.killScriptButton.TextColor3 = Theme.TextWhite
+			UI.killScriptButton.BackgroundColor3 = Theme.BgActive
+			task.spawn(function()
+				task.wait(0.2)
+				terminateScript()
+			end)
+		end
+	end)
+end
+
+-- ESP & Visuals Tab
+UI.humEspButton = createButton(espContainer, "Player & NPC ESP (Boxes/HP): OFF", Theme.TextWhite, 1)
+UI.espIgnoreAnchoredButton = createButton(espContainer, "ESP Skip Anchored Targets: ON", Theme.TextWhite, 2, Theme.BgActive)
+UI.pausedScreenButton = createButton(espContainer, "Remove Network Pause Popups: ON", Theme.TextWhite, 3, Theme.BgActive)
+UI.noTextureButton = createButton(espContainer, "Performance Mode (Flat/No FX): OFF", Theme.TextSilver, 4)
+UI.noFogButton = createButton(espContainer, "Remove Fog & Atmosphere: OFF", Theme.TextSilver, 5)
+UI.fullBrightButton = createButton(espContainer, "FullBright Lighting: OFF", Theme.TextSilver, 6)
+
+-- OmniFling Tab
+UI.flingStatusLabel = Instance.new("TextLabel")
+UI.flingStatusLabel.Size = UDim2.new(1, 0, 0, 20)
+UI.flingStatusLabel.BackgroundTransparency = 1
+UI.flingStatusLabel.Font = Enum.Font.GothamBold
+UI.flingStatusLabel.Text = "Selected Targets: 0"
+UI.flingStatusLabel.TextColor3 = Theme.TextSilver
+UI.flingStatusLabel.TextSize = 12
+UI.flingStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+UI.flingStatusLabel.LayoutOrder = 1
+UI.flingStatusLabel.Parent = combatContainer
+
+do
+	local searchContainer = Instance.new("Frame")
+	searchContainer.Size = UDim2.new(1, 0, 0, 28)
+	searchContainer.BackgroundColor3 = Theme.BgPanel
+	searchContainer.BackgroundTransparency = 0.12
+	searchContainer.BorderSizePixel = 0
+	searchContainer.LayoutOrder = 2
+	searchContainer.Parent = combatContainer
+	addCorner(searchContainer, 4)
+	addStroke(searchContainer, 1, Theme.StrokeSubtle, 0.6)
+
+	UI.searchBox = Instance.new("TextBox")
+	UI.searchBox.Size = UDim2.new(1, -12, 1, 0)
+	UI.searchBox.Position = UDim2.new(0, 6, 0, 0)
+	UI.searchBox.BackgroundTransparency = 1
+	UI.searchBox.Font = Enum.Font.GothamSemibold
+	UI.searchBox.PlaceholderText = "Filter players or NPCs by name..."
+	UI.searchBox.PlaceholderColor3 = Theme.TextMuted
+	UI.searchBox.Text = ""
+	UI.searchBox.TextColor3 = Theme.TextWhite
+	UI.searchBox.TextSize = 11
+	UI.searchBox.TextXAlignment = Enum.TextXAlignment.Left
+	UI.searchBox.ClearTextOnFocus = false
+	UI.searchBox.Parent = searchContainer
+end
+
+local dualListContainer = Instance.new("Frame")
+dualListContainer.Size = UDim2.new(1, 0, 0, 175)
+dualListContainer.BackgroundTransparency = 1
+dualListContainer.LayoutOrder = 3
+dualListContainer.Parent = combatContainer
+
+do
+	local dualListLayout = Instance.new("UIListLayout")
+	dualListLayout.FillDirection = Enum.FillDirection.Horizontal
+	dualListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	dualListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	dualListLayout.Padding = UDim.new(0, 8)
+	dualListLayout.Parent = dualListContainer
+end
+
+local function buildTargetColumn(order, titleText, titleColor, strokeColor)
+	local wrapper = Instance.new("Frame")
+	wrapper.Size = UDim2.new(0.49, 0, 1, 0)
+	wrapper.BackgroundColor3 = Theme.BgPanel
+	wrapper.BackgroundTransparency = 0.12
+	wrapper.BorderSizePixel = 0
+	wrapper.LayoutOrder = order
+	wrapper.Parent = dualListContainer
+	addCorner(wrapper, 4)
+	addStroke(wrapper, 1, Theme.StrokeSubtle, 0.65)
+
+	local header = Instance.new("TextLabel")
+	header.Size = UDim2.new(1, 0, 0, 18)
+	header.Position = UDim2.new(0, 0, 0, 2)
+	header.BackgroundTransparency = 1
+	header.Font = Enum.Font.GothamBold
+	header.Text = titleText
+	header.TextColor3 = titleColor
+	header.TextSize = 11
+	if strokeColor then
+		header.TextStrokeTransparency = 0.4
+		header.TextStrokeColor3 = strokeColor
+	end
+	header.Parent = wrapper
+
+	local btnRow = Instance.new("Frame")
+	btnRow.Size = UDim2.new(1, -8, 0, 18)
+	btnRow.Position = UDim2.new(0, 4, 0, 21)
+	btnRow.BackgroundTransparency = 1
+	btnRow.Parent = wrapper
+
+	local bindAll = Instance.new("TextButton")
+	bindAll.Size = UDim2.new(0.48, 0, 1, 0)
+	bindAll.BackgroundColor3 = Theme.BgCard
+	bindAll.BorderSizePixel = 0
+	bindAll.Font = Enum.Font.GothamSemibold
+	bindAll.Text = "Select All"
+	bindAll.TextColor3 = Theme.TextWhite
+	bindAll.TextSize = 10
+	bindAll.Parent = btnRow
+	addCorner(bindAll, 3)
+
+	local relAll = Instance.new("TextButton")
+	relAll.Size = UDim2.new(0.48, 0, 1, 0)
+	relAll.Position = UDim2.new(0.52, 0, 0, 0)
+	relAll.BackgroundColor3 = Theme.BgCard
+	relAll.BorderSizePixel = 0
+	relAll.Font = Enum.Font.GothamSemibold
+	relAll.Text = "Clear All"
+	relAll.TextColor3 = Theme.TextSilver
+	relAll.TextSize = 10
+	relAll.Parent = btnRow
+	addCorner(relAll, 3)
+
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Size = UDim2.new(1, -8, 1, -43)
+	scroll.Position = UDim2.new(0, 4, 0, 41)
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 3
+	scroll.ScrollBarImageColor3 = Theme.AccentSilver
+	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	scroll.Parent = wrapper
+
+	return scroll, bindAll, relAll
+end
+
+local playerScrollFrame, selectAllPlayersBtn, deselectAllPlayersBtn = buildTargetColumn(1, "Players", Theme.PlayerText, nil)
+local entityScrollFrame, selectAllEntitiesBtn, deselectAllEntitiesBtn = buildTargetColumn(2, "NPCs / Entities", Theme.NpcText, Theme.NpcStroke)
+
+do
+	local flingActionContainer = Instance.new("Frame")
+	flingActionContainer.Size = UDim2.new(1, 0, 0, 32)
+	flingActionContainer.BackgroundTransparency = 1
+	flingActionContainer.LayoutOrder = 4
+	flingActionContainer.Parent = combatContainer
+
+	UI.startFlingBtn = Instance.new("TextButton")
+	UI.startFlingBtn.Size = UDim2.new(0.485, 0, 1, 0)
+	UI.startFlingBtn.BackgroundColor3 = Theme.BgActive
+	UI.startFlingBtn.BackgroundTransparency = 0.08
+	UI.startFlingBtn.BorderSizePixel = 0
+	UI.startFlingBtn.Font = Enum.Font.GothamBold
+	UI.startFlingBtn.Text = "START OMNIFLING"
+	UI.startFlingBtn.TextColor3 = Theme.TextWhite
+	UI.startFlingBtn.TextSize = 11
+	UI.startFlingBtn.Parent = flingActionContainer
+	addCorner(UI.startFlingBtn, 4)
+	addStroke(UI.startFlingBtn, 1, Theme.StrokeBright, 0.35)
+
+	UI.stopFlingBtn = Instance.new("TextButton")
+	UI.stopFlingBtn.Size = UDim2.new(0.485, 0, 1, 0)
+	UI.stopFlingBtn.Position = UDim2.new(0.515, 0, 0, 0)
+	UI.stopFlingBtn.BackgroundColor3 = Theme.BgCard
+	UI.stopFlingBtn.BackgroundTransparency = 0.1
+	UI.stopFlingBtn.BorderSizePixel = 0
+	UI.stopFlingBtn.Font = Enum.Font.GothamBold
+	UI.stopFlingBtn.Text = "STOP & RETURN"
+	UI.stopFlingBtn.TextColor3 = Theme.TextSilver
+	UI.stopFlingBtn.TextSize = 11
+	UI.stopFlingBtn.Parent = flingActionContainer
+	addCorner(UI.stopFlingBtn, 4)
+	addStroke(UI.stopFlingBtn, 1, Theme.StrokeSubtle, 0.6)
+end
+
+UI.targetNearestBtn = createButton(combatContainer, "Auto-Target Nearest Only: OFF", Theme.TextWhite, 5)
+
+do
+	local function syncPredictorState()
+		State.movementPredictorEnabled = isAnyPredictorActive()
+		predictor:SetEnabled(State.pingHitboxPredictorEnabled)
+		predictor:SetAdaptiveNetSpeedEnabled(State.adaptiveNetSpeedPredictorEnabled)
+		if not isAnyPredictorActive() then
+			predictor:ClearAll()
+		end
+	end
+
+	UI.pingPredictorBtn = createButton(
+		combatContainer,
+		"Ping Hitbox Predictor (Lag Lead): OFF",
+		Theme.TextWhite,
+		6,
+		Theme.BgButton
+	)
+	UI.pingPredictorBtn.MouseButton1Click:Connect(function()
+		State.pingHitboxPredictorEnabled = not State.pingHitboxPredictorEnabled
+		syncPredictorState()
+		setToggleButtonVisual(
+			UI.pingPredictorBtn,
+			State.pingHitboxPredictorEnabled,
+			"Ping Hitbox Predictor (Lag Lead): ON",
+			"Ping Hitbox Predictor (Lag Lead): OFF",
+			Theme.TextWhite,
+			Theme.TextWhite
+		)
+		if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+	end)
+
+	UI.adaptiveNetSpeedPredictorBtn = createButton(
+		combatContainer,
+		"Adaptive Net + Speed Predictor: OFF",
+		Theme.TextWhite,
+		7,
+		Theme.BgButton
+	)
+	UI.adaptiveNetSpeedPredictorBtn.MouseButton1Click:Connect(function()
+		State.adaptiveNetSpeedPredictorEnabled = not State.adaptiveNetSpeedPredictorEnabled
+		syncPredictorState()
+		setToggleButtonVisual(
+			UI.adaptiveNetSpeedPredictorBtn,
+			State.adaptiveNetSpeedPredictorEnabled,
+			"Adaptive Net + Speed Predictor: ON",
+			"Adaptive Net + Speed Predictor: OFF",
+			Theme.TextWhite,
+			Theme.TextWhite
+		)
+		if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+	end)
+
+	local autoIgnoreAnchoredBtn = createButton(
+		combatContainer,
+		State.autoIgnoreAnchoredEnabled and "Skip Anchored Fling Targets: ON" or "Skip Anchored Fling Targets: OFF",
+		State.autoIgnoreAnchoredEnabled and Theme.TextWhite or Theme.TextSilver,
+		8,
+		State.autoIgnoreAnchoredEnabled and Theme.BgActive or Theme.BgButton
+	)
+	autoIgnoreAnchoredBtn.MouseButton1Click:Connect(function()
+		State.autoIgnoreAnchoredEnabled = not State.autoIgnoreAnchoredEnabled
+		setToggleButtonVisual(
+			autoIgnoreAnchoredBtn,
+			State.autoIgnoreAnchoredEnabled,
+			"Skip Anchored Fling Targets: ON",
+			"Skip Anchored Fling Targets: OFF"
+		)
+		if Fn.RefreshTargetLists then Fn.RefreshTargetLists(false) end
+		if Fn.UpdateFlingStatus then Fn.UpdateFlingStatus() end
+	end)
+
+	local autoIgnoreNoCollisionBtn = createButton(
+		combatContainer,
+		State.autoIgnoreNoCollisionEnabled and "Skip No-Collision Fling Targets: ON" or "Skip No-Collision Fling Targets: OFF",
+		State.autoIgnoreNoCollisionEnabled and Theme.TextWhite or Theme.TextSilver,
+		9,
+		State.autoIgnoreNoCollisionEnabled and Theme.BgActive or Theme.BgButton
+	)
+	autoIgnoreNoCollisionBtn.MouseButton1Click:Connect(function()
+		State.autoIgnoreNoCollisionEnabled = not State.autoIgnoreNoCollisionEnabled
+		setToggleButtonVisual(
+			autoIgnoreNoCollisionBtn,
+			State.autoIgnoreNoCollisionEnabled,
+			"Skip No-Collision Fling Targets: ON",
+			"Skip No-Collision Fling Targets: OFF"
+		)
+		if Fn.RefreshTargetLists then Fn.RefreshTargetLists(false) end
+		if Fn.UpdateFlingStatus then Fn.UpdateFlingStatus() end
+	end)
+
+	UI.flingFreecamBtn = createButton(
+		combatContainer,
+		State.flingFreecamEnabled and "Freecam (Mobile + WASD): ON" or "Freecam (Mobile + WASD): OFF",
+		Theme.TextWhite,
+		10,
+		State.flingFreecamEnabled and Theme.BgActive or Theme.BgButton
+	)
+	UI.flingFreecamBtn.MouseButton1Click:Connect(function()
+		State.flingFreecamEnabled = not State.flingFreecamEnabled
+		setToggleButtonVisual(
+			UI.flingFreecamBtn,
+			State.flingFreecamEnabled,
+			"Freecam (Mobile + WASD): ON",
+			"Freecam (Mobile + WASD): OFF",
+			Theme.TextWhite,
+			Theme.TextWhite
+		)
+		if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+		if Fn.syncFreecamAvatarLock then pcall(Fn.syncFreecamAvatarLock) end
+		if Fn.syncFlingCameraMode then pcall(Fn.syncFlingCameraMode) end
+		if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+	end)
+
+	local seatedFlingBtn = createButton(combatContainer, "Seated Fling Mode: OFF", Theme.TextSilver, 11)
+	seatedFlingBtn.MouseButton1Click:Connect(function()
+		State.seatedFlingEnabled = not State.seatedFlingEnabled
+		setToggleButtonVisual(
+			seatedFlingBtn,
+			State.seatedFlingEnabled,
+			"Seated Fling Mode: ON",
+			"Seated Fling Mode: OFF"
+		)
+	end)
+
+	UI.flingSwimAnimBtn = createButton(
+		combatContainer,
+		"Fling Swim State + Animation: OFF",
+		Theme.TextSilver,
+		12,
+		Theme.BgButton
+	)
+	UI.flingSwimAnimBtn.MouseButton1Click:Connect(function()
+		State.flingSwimAnimEnabled = not State.flingSwimAnimEnabled
+		setToggleButtonVisual(
+			UI.flingSwimAnimBtn,
+			State.flingSwimAnimEnabled,
+			"Fling Swim State + Animation: ON",
+			"Fling Swim State + Animation: OFF"
+		)
+		if Fn.syncFlingSwimStateAndAnim then
+			pcall(Fn.syncFlingSwimStateAndAnim)
+		end
+	end)
+
+	UI.limbCollisionBtn = createButton(
+		combatContainer,
+		"Limb + Held Item Collision: OFF",
+		Theme.TextSilver,
+		13,
+		Theme.BgButton
+	)
+	UI.limbCollisionBtn.MouseButton1Click:Connect(function()
+		State.limbCollisionBoostEnabled = not State.limbCollisionBoostEnabled
+		if State.limbCollisionBoostEnabled then
+			applyLimbAndHeldItemCollision()
+		else
+			restoreLimbAndHeldItemCollision()
+		end
+		syncLimbCollisionUI()
+	end)
+
+	local weaponRow = Instance.new("Frame")
+	weaponRow.Size = UDim2.new(1, 0, 0, 32)
+	weaponRow.BackgroundTransparency = 1
+	weaponRow.LayoutOrder = 14
+	weaponRow.Parent = combatContainer
+
+	UI.autoEquipWeaponBtn = Instance.new("TextButton")
+	UI.autoEquipWeaponBtn.Size = UDim2.new(0.485, 0, 1, 0)
+	UI.autoEquipWeaponBtn.BackgroundColor3 = State.autoEquipWeaponEnabled and Theme.BgActive or Theme.BgButton
+	UI.autoEquipWeaponBtn.BackgroundTransparency = 0.08
+	UI.autoEquipWeaponBtn.BorderSizePixel = 0
+	UI.autoEquipWeaponBtn.Font = Enum.Font.GothamSemibold
+	UI.autoEquipWeaponBtn.Text = State.autoEquipWeaponEnabled and "Auto-Equip Weapon: ON" or "Auto-Equip Weapon: OFF"
+	UI.autoEquipWeaponBtn.TextColor3 = State.autoEquipWeaponEnabled and Theme.TextWhite or Theme.TextSilver
+	UI.autoEquipWeaponBtn.TextSize = 11
+	UI.autoEquipWeaponBtn.Parent = weaponRow
+	addCorner(UI.autoEquipWeaponBtn, 4)
+	addStroke(UI.autoEquipWeaponBtn, 1, Theme.StrokeSubtle, 0.65)
+
+	UI.selectFlingWeaponBtn = Instance.new("TextButton")
+	UI.selectFlingWeaponBtn.Size = UDim2.new(0.485, 0, 1, 0)
+	UI.selectFlingWeaponBtn.Position = UDim2.new(0.515, 0, 0, 0)
+	UI.selectFlingWeaponBtn.BackgroundColor3 = Theme.BgCard
+	UI.selectFlingWeaponBtn.BackgroundTransparency = 0.08
+	UI.selectFlingWeaponBtn.BorderSizePixel = 0
+	UI.selectFlingWeaponBtn.Font = Enum.Font.GothamSemibold
+	UI.selectFlingWeaponBtn.Text = "OmniFling Weapon: Auto"
+	UI.selectFlingWeaponBtn.TextColor3 = Theme.TextWhite
+	UI.selectFlingWeaponBtn.TextSize = 11
+	UI.selectFlingWeaponBtn.Parent = weaponRow
+	addCorner(UI.selectFlingWeaponBtn, 4)
+	addStroke(UI.selectFlingWeaponBtn, 1, Theme.StrokeSubtle, 0.65)
+
+	UI.autoEquipWeaponBtn.MouseButton1Click:Connect(function()
+		State.autoEquipWeaponEnabled = not State.autoEquipWeaponEnabled
+		setToggleButtonVisual(
+			UI.autoEquipWeaponBtn,
+			State.autoEquipWeaponEnabled,
+			"Auto-Equip Weapon: ON",
+			"Auto-Equip Weapon: OFF"
+		)
+	end)
+
+	UI.selectFlingWeaponBtn.MouseButton1Click:Connect(function()
+		cycleSelectedFlingWeapon()
+	end)
+
+	UI.autoFireFlingBtn = createButton(
+		combatContainer,
+		State.autoFireFlingEnabled and "Auto-Fire at Target While Flinging: ON" or "Auto-Fire at Target While Flinging: OFF",
+		State.autoFireFlingEnabled and Theme.TextWhite or Theme.TextSilver,
+		15,
+		State.autoFireFlingEnabled and Theme.BgActive or Theme.BgButton
+	)
+	UI.autoFireFlingBtn.MouseButton1Click:Connect(function()
+		State.autoFireFlingEnabled = not State.autoFireFlingEnabled
+		setToggleButtonVisual(
+			UI.autoFireFlingBtn,
+			State.autoFireFlingEnabled,
+			"Auto-Fire at Target While Flinging: ON",
+			"Auto-Fire at Target While Flinging: OFF"
+		)
+	end)
+end
+
+-- Keep limbs & held items collidable while enabled, and restore on character respawn
+trackConnection(RunService.Stepped:Connect(function()
+	if State.isTerminated or not State.limbCollisionBoostEnabled then return end
+	applyLimbAndHeldItemCollision()
+end))
+
+trackConnection(LocalPlayer.CharacterAdded:Connect(function()
+	if State.isTerminated or not State.limbCollisionBoostEnabled then return end
+	task.defer(applyLimbAndHeldItemCollision)
+end))
+
+-- Player Stats Tab
+local avatarViewport, avCam
+do
+	local statsPanel = Instance.new("Frame")
+	statsPanel.Name = "StatsPanel"
+	statsPanel.Size = UDim2.new(1, 0, 0, 250)
+	statsPanel.BackgroundColor3 = Theme.BgPanel
+	statsPanel.BackgroundTransparency = 0.12
+	statsPanel.BorderSizePixel = 0
+	statsPanel.LayoutOrder = 1
+	statsPanel.Parent = statsContainer
+	addCorner(statsPanel, 4)
+	addStroke(statsPanel, 1, Theme.StrokeSubtle, 0.6)
+
+	local statsTitle = Instance.new("TextLabel")
+	statsTitle.Size = UDim2.new(1, -12, 0, 22)
+	statsTitle.Position = UDim2.new(0, 6, 0, 2)
+	statsTitle.BackgroundTransparency = 1
+	statsTitle.Font = Enum.Font.GothamBold
+	statsTitle.Text = LocalPlayer.Name .. " — Khilasks Live Stats"
+	statsTitle.TextColor3 = Theme.TextWhite
+	statsTitle.TextSize = 12
+	statsTitle.TextXAlignment = Enum.TextXAlignment.Left
+	statsTitle.Parent = statsPanel
+
+	local statsTableContainer = Instance.new("Frame")
+	statsTableContainer.Size = UDim2.new(0.63, -4, 1, -30)
+	statsTableContainer.Position = UDim2.new(0, 6, 0, 25)
+	statsTableContainer.BackgroundColor3 = Theme.BgCard
+	statsTableContainer.BackgroundTransparency = 0.18
+	statsTableContainer.BorderSizePixel = 0
+	statsTableContainer.Parent = statsPanel
+	addCorner(statsTableContainer, 4)
+
+	local tableLayout = Instance.new("UIListLayout")
+	tableLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	tableLayout.Padding = UDim.new(0, 1)
+	tableLayout.Parent = statsTableContainer
+
+	local statKeys = { "Name", "Health", "Speed (Studs/s)", "WalkSpeed", "JumpHeight", "Status", "Weight (kg)", "Gravity", "Coordinates" }
+	for i, key in ipairs(statKeys) do
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 21)
+		row.BackgroundTransparency = 1
+		row.LayoutOrder = i
+		row.Parent = statsTableContainer
+
+		local kLabel = Instance.new("TextLabel")
+		kLabel.Size = UDim2.new(0.4, 0, 1, 0)
+		kLabel.Position = UDim2.new(0, 6, 0, 0)
+		kLabel.BackgroundTransparency = 1
+		kLabel.Font = Enum.Font.GothamSemibold
+		kLabel.Text = "• " .. key .. ":"
+		kLabel.TextColor3 = Theme.TextMuted
+		kLabel.TextSize = 10
+		kLabel.TextXAlignment = Enum.TextXAlignment.Left
+		kLabel.Parent = row
+
+		local vLabel = Instance.new("TextLabel")
+		vLabel.Size = UDim2.new(0.57, 0, 1, 0)
+		vLabel.Position = UDim2.new(0.4, 0, 0, 0)
+		vLabel.BackgroundTransparency = 1
+		vLabel.Font = Enum.Font.GothamBold
+		vLabel.Text = "Loading..."
+		vLabel.TextColor3 = Theme.TextWhite
+		vLabel.TextSize = 10
+		vLabel.TextXAlignment = Enum.TextXAlignment.Left
+		vLabel.Parent = row
+
+		statLabels[key] = vLabel
+	end
+
+	avatarViewport = Instance.new("ViewportFrame")
+	avatarViewport.Size = UDim2.new(0.35, -4, 1, -30)
+	avatarViewport.Position = UDim2.new(0.64, 0, 0, 25)
+	avatarViewport.BackgroundColor3 = Theme.BgCard
+	avatarViewport.BackgroundTransparency = 0.18
+	avatarViewport.BorderSizePixel = 0
+	avatarViewport.Parent = statsPanel
+	addCorner(avatarViewport, 4)
+
+	avCam = Instance.new("Camera")
+	avatarViewport.CurrentCamera = avCam
+	avCam.Parent = avatarViewport
+end
+
+local function applyForceThirdPersonNoclipCam()
+	if State.isTerminated or not State.forceThirdPersonNoclipCamEnabled then return end
+	if State.flingFreecamEnabled then return end
+	pcall(function()
+		LocalPlayer.CameraMode = Enum.CameraMode.Classic
+		LocalPlayer.CameraMaxZoomDistance = 99999
+		LocalPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+		local cam = getActiveCamera()
+		if cam and not State.FlingActive then
+			cam.CameraType = Enum.CameraType.Custom
+		end
+	end)
+end
+
+local function restoreThirdPersonNoclipCam()
+	pcall(function()
+		LocalPlayer.CameraMode = originalCameraSettings.CameraMode
+		LocalPlayer.CameraMaxZoomDistance = originalCameraSettings.CameraMaxZoomDistance
+		LocalPlayer.DevCameraOcclusionMode = originalCameraSettings.DevCameraOcclusionMode
+		local cam = getActiveCamera()
+		if cam and not State.flingFreecamEnabled then
+			cam.CameraType = Enum.CameraType.Custom
+		end
+	end)
+end
+
+UI.forceThirdPersonNoclipBtn = createButton(
+	statsContainer,
+	"Force 3rd POV + 99999 Zoom + Noclip Cam: OFF",
+	Theme.TextWhite,
+	2,
+	Theme.BgButton
+)
+
+UI.forceThirdPersonNoclipBtn.MouseButton1Click:Connect(function()
+	State.forceThirdPersonNoclipCamEnabled = not State.forceThirdPersonNoclipCamEnabled
+	setToggleButtonVisual(
+		UI.forceThirdPersonNoclipBtn,
+		State.forceThirdPersonNoclipCamEnabled,
+		"Force 3rd POV + 99999 Zoom + Noclip Cam: ON",
+		"Force 3rd POV + 99999 Zoom + Noclip Cam: OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+	if State.forceThirdPersonNoclipCamEnabled then
+		applyForceThirdPersonNoclipCam()
+	else
+		restoreThirdPersonNoclipCam()
+	end
+end)
+
+trackConnection(RunService.RenderStepped:Connect(function()
+	if State.isTerminated or not State.forceThirdPersonNoclipCamEnabled then return end
+	applyForceThirdPersonNoclipCam()
+end))
+
+local function getModelMassKg(model)
+	local totalMass = 0
+	local usedAssembly = false
+	pcall(function()
+		local root = getCharacterRoot(model)
+		if root and root:IsA("BasePart") and not root.Anchored then
+			local okAsm, asmMass = pcall(function() return root.AssemblyMass end)
+			if okAsm and isFiniteNumber(asmMass) and asmMass > 0 then
+				totalMass = asmMass
+				usedAssembly = true
+			end
+		end
+		if not usedAssembly then
+			local scan = inspectModelAssembly(model)
+			local parts = (scan and scan.baseParts) or model:GetDescendants()
+			for _, part in ipairs(parts) do
+				if part:IsA("BasePart") and not part.Massless then
+					totalMass = totalMass + part:GetMass()
+				end
+			end
+		end
+	end)
+	return math.floor(totalMass)
+end
+
+do
+	local clonedAvatarModel = nil
+	local function updateAvatarPreview()
+		if State.isTerminated then return end
+		pcall(function()
+			if clonedAvatarModel then clonedAvatarModel:Destroy() clonedAvatarModel = nil end
+			local char = LocalPlayer.Character
+			if char then
+				State.cachedSelfWeightKg = getModelMassKg(char)
+				char.Archivable = true
+				clonedAvatarModel = char:Clone()
+				for _, obj in ipairs(clonedAvatarModel:GetDescendants()) do
+					if obj:IsA("Script") or obj:IsA("LocalScript") then obj:Destroy() end
+				end
+				clonedAvatarModel.Parent = avatarViewport
+				local head = clonedAvatarModel:FindFirstChild("Head") or clonedAvatarModel.PrimaryPart
+				if head then
+					local rootPart = getCharacterRoot(clonedAvatarModel) or head
+					avCam.CFrame = CFrame.new(rootPart.Position + Vector3.new(0, 0.5, -7.5), rootPart.Position + Vector3.new(0, 0.5, 0))
+				end
+			end
+		end)
+	end
+
+	trackConnection(LocalPlayer.CharacterAdded:Connect(function()
+		task.wait(1)
+		updateAvatarPreview()
+	end))
+	task.defer(updateAvatarPreview)
+end
+
+local tabButtons = {
+	{ tab = espContainer, btn = espTabBtn },
+	{ tab = combatContainer, btn = combatTabBtn },
+	{ tab = flingCtrlContainer, btn = flingCtrlTabBtn },
+	{ tab = statsContainer, btn = statsTabBtn },
+	{ tab = notesContainer, btn = notesTabBtn },
+	{ tab = settingsContainer, btn = nil }
+}
+
+local function switchTab(activeTab, activeBtn)
+	for _, entry in ipairs(tabButtons) do
+		entry.tab.Visible = false
+		if entry.btn then
+			entry.btn.BackgroundColor3 = Theme.BgButton
+			entry.btn.TextColor3 = Theme.TextSilver
+		end
+	end
+	activeTab.Visible = true
+	if activeBtn then
+		activeBtn.BackgroundColor3 = Theme.BgActive
+		activeBtn.TextColor3 = Theme.TextWhite
+	end
+end
+
+espTabBtn.MouseButton1Click:Connect(function() switchTab(espContainer, espTabBtn) end)
+combatTabBtn.MouseButton1Click:Connect(function()
+	switchTab(combatContainer, combatTabBtn)
+	if Fn.RefreshTargetLists then Fn.RefreshTargetLists(false) end
+end)
+flingCtrlTabBtn.MouseButton1Click:Connect(function() switchTab(flingCtrlContainer, flingCtrlTabBtn) end)
+statsTabBtn.MouseButton1Click:Connect(function() switchTab(statsContainer, statsTabBtn) end)
+notesTabBtn.MouseButton1Click:Connect(function() switchTab(notesContainer, notesTabBtn) end)
+UI.gearButton.MouseButton1Click:Connect(function() switchTab(settingsContainer, nil) end)
+
+-- Settings Utility Functions
+do
+	local function startAntiAfk()
+		if Connections.antiAfk then Connections.antiAfk:Disconnect() end
+		Connections.antiAfk = trackConnection(LocalPlayer.Idled:Connect(function()
+			if State.isTerminated or not State.antiAfkEnabled then return end
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+		end))
+	end
+
+	local function stopAntiAfk()
+		if Connections.antiAfk then Connections.antiAfk:Disconnect() Connections.antiAfk = nil end
+	end
+
+	local function startAutoRejoin()
+		if Connections.autoRejoin then Connections.autoRejoin:Disconnect() end
+		Connections.autoRejoin = trackConnection(GuiService.ErrorMessageChanged:Connect(function(msg)
+			if State.isTerminated or not State.autoRejoinEnabled then return end
+			if msg and msg ~= "" then
+				task.delay(1, function()
+					if State.isTerminated or not State.autoRejoinEnabled then return end
+					pcall(function()
+						if #Players:GetPlayers() <= 1 then
+							TeleportService:Teleport(game.PlaceId, LocalPlayer)
+						else
+							TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+						end
+					end)
+				end)
+			end
+		end))
+	end
+
+	local function stopAutoRejoin()
+		if Connections.autoRejoin then Connections.autoRejoin:Disconnect() Connections.autoRejoin = nil end
+	end
+
+	local function isAdInstance(obj)
+		local lowerName = obj.Name:lower()
+		return string.find(lowerName, "ad", 1, true) ~= nil
+			and (string.find(lowerName, "billboard", 1, true) ~= nil
+				or string.find(lowerName, "poster", 1, true) ~= nil
+				or string.find(lowerName, "banner", 1, true) ~= nil
+				or obj:IsA("BillboardGui")
+				or obj:IsA("SurfaceGui")
+				or obj:IsA("Decal")
+				or obj:IsA("Texture"))
+	end
+
+	local function purgeAdsOnce()
+		pcall(function()
+			for _, obj in ipairs(Workspace:GetDescendants()) do
+				if isAdInstance(obj) then
+					obj:Destroy()
+				end
+			end
+		end)
+	end
+
+	local function startAdPurge()
+		task.defer(purgeAdsOnce)
+		if Connections.adPurge then Connections.adPurge:Disconnect() end
+		Connections.adPurge = trackConnection(Workspace.DescendantAdded:Connect(function(obj)
+			if State.isTerminated or not State.removeAdsEnabled then return end
+			if isAdInstance(obj) then
+				pcall(function() obj:Destroy() end)
+			end
+		end))
+	end
+
+	local function stopAdPurge()
+		if Connections.adPurge then Connections.adPurge:Disconnect() Connections.adPurge = nil end
+	end
+
+	local function neutralizeAndRemoveBlur(obj)
+		if obj and obj:IsA("BlurEffect") then
+			pcall(function()
+				obj.Size = 0
+				obj.Enabled = false
+				obj:Destroy()
+			end)
+		end
+	end
+
+	local function purgeBlurInRoot(root)
+		if not root then return end
+		pcall(function()
+			for _, obj in ipairs(root:GetChildren()) do
+				if obj:IsA("BlurEffect") then
+					neutralizeAndRemoveBlur(obj)
+				end
+			end
+		end)
+	end
+
+	local function hookBlurRoot(root, key)
+		if not root then return end
+		if Connections[key] then Connections[key]:Disconnect() end
+		Connections[key] = trackConnection(root.ChildAdded:Connect(function(obj)
+			if State.isTerminated or not State.removeBlurEnabled then return end
+			if obj:IsA("BlurEffect") then
+				neutralizeAndRemoveBlur(obj)
+			end
+		end))
+	end
+
+	local function startBlurPurge()
+		purgeBlurInRoot(Lighting)
+		purgeBlurInRoot(getActiveCamera())
+		hookBlurRoot(Lighting, "blurPurgeLighting")
+		hookBlurRoot(getActiveCamera(), "blurPurgeCamera")
+	end
+
+	local function stopBlurPurge()
+		for _, key in ipairs({ "blurPurgeLighting", "blurPurgeCamera" }) do
+			if Connections[key] then
+				Connections[key]:Disconnect()
+				Connections[key] = nil
+			end
+		end
+	end
+
+	Fn.stopSettingsUtilities = function()
+		stopAntiAfk()
+		stopAutoRejoin()
+		stopAdPurge()
+		stopBlurPurge()
+		pcall(function() RunService:Set3dRenderingEnabled(true) end)
+	end
+
+	UI.antiAfkBtn.MouseButton1Click:Connect(function()
+		State.antiAfkEnabled = not State.antiAfkEnabled
+		setToggleButtonVisual(
+			UI.antiAfkBtn,
+			State.antiAfkEnabled,
+			"Anti-AFK (Prevent Idle Kick): ON",
+			"Anti-AFK (Prevent Idle Kick): OFF"
+		)
+		if State.antiAfkEnabled then startAntiAfk() else stopAntiAfk() end
+	end)
+
+	UI.autoRejoinBtn.MouseButton1Click:Connect(function()
+		State.autoRejoinEnabled = not State.autoRejoinEnabled
+		setToggleButtonVisual(
+			UI.autoRejoinBtn,
+			State.autoRejoinEnabled,
+			"Auto-Rejoin on Disconnect: ON",
+			"Auto-Rejoin on Disconnect: OFF"
+		)
+		if State.autoRejoinEnabled then startAutoRejoin() else stopAutoRejoin() end
+	end)
+
+	UI.instantRespawnBtn.MouseButton1Click:Connect(function()
+		triggerInstantRespawn()
+		notify("Khilasks Respawn", "Character respawned immediately.", 2)
+	end)
+
+	UI.removeAdsBtn.MouseButton1Click:Connect(function()
+		State.removeAdsEnabled = not State.removeAdsEnabled
+		setToggleButtonVisual(
+			UI.removeAdsBtn,
+			State.removeAdsEnabled,
+			"Hide Ad Billboards/Decals: ON",
+			"Hide Ad Billboards/Decals: OFF"
+		)
+		if State.removeAdsEnabled then startAdPurge() else stopAdPurge() end
+	end)
+
+	UI.removeBlurBtn.MouseButton1Click:Connect(function()
+		State.removeBlurEnabled = not State.removeBlurEnabled
+		setToggleButtonVisual(
+			UI.removeBlurBtn,
+			State.removeBlurEnabled,
+			"Disable Screen Blur Effects: ON",
+			"Disable Screen Blur Effects: OFF"
+		)
+		if State.removeBlurEnabled then startBlurPurge() else stopBlurPurge() end
+	end)
+
+	if State.autoRejoinEnabled then startAutoRejoin() end
+	if State.removeAdsEnabled then startAdPurge() end
+	if State.removeBlurEnabled then startBlurPurge() end
+end
+
+local function hasAnchoredAssemblyLock(charModel, humanoid)
+	local rootPart = getCharacterRoot(charModel)
+	if rootPart and rootPart.Anchored then
+		return true
+	end
+
+	if humanoid and humanoid.SeatPart then
+		local seat = humanoid.SeatPart
+		if seat.Anchored or (seat.AssemblyRootPart and seat.AssemblyRootPart.Anchored) then
+			return true
+		end
+	end
+
+	if charModel then
+		local scan = inspectModelAssembly(charModel)
+		if scan then
+			if scan.hasSeatWeld then
+				return true
+			end
+			if scan.totalParts > 0 then
+				local spanX = scan.boundsSize and scan.boundsSize.X or 0
+				local spanY = scan.boundsSize and scan.boundsSize.Y or 0
+				local spanZ = scan.boundsSize and scan.boundsSize.Z or 0
+				local isBossRig = math.max(spanX, spanZ) > (FlingConfig.NormalExtentThreshold * 1.25) or spanY > (FlingConfig.NormalExtentThreshold * 1.45)
+				local ratio = scan.anchoredCount / scan.totalParts
+				return isBossRig and (ratio >= 0.90) or (ratio >= 0.65)
+			end
+		end
+	end
+
+	return false
+end
+
+local function isTargetAnchored(charModel, humanoid)
+	return State.autoIgnoreAnchoredEnabled and hasAnchoredAssemblyLock(charModel, humanoid)
+end
+
+local function hasNoCollisionAssembly(charModel, humanoid)
+	local rootPart = (humanoid and humanoid.RootPart) or getCharacterRoot(charModel)
+	if rootPart and rootPart:IsA("BasePart") and not rootPart.CanCollide then
+		return true
+	end
+	if charModel then
+		local scan = inspectModelAssembly(charModel)
+		if scan and scan.totalParts > 0 and scan.collidableCount == 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function isTargetNoCollision(charModel, humanoid)
+	return State.autoIgnoreNoCollisionEnabled and hasNoCollisionAssembly(charModel, humanoid)
+end
+
+local function isModelAnchoredForESP(model, humanoid)
+	return State.espIgnoreAnchoredEnabled and hasAnchoredAssemblyLock(model, humanoid)
+end
+
+-- OmniFling Movement Lock & Standby Hold When No Target Is Available
+do
+	local moveLockState = {
+		locked = false,
+		savedWalkSpeed = nil,
+		savedJumpPower = nil,
+		savedJumpHeight = nil,
+		savedAutoRotate = nil,
+		hookedHum = nil
+	}
+
+	local standbyHoldState = {
+		active = false,
+		anchorCf = nil,
+		hookedRoot = nil,
+		savedAnchored = nil
+	}
+
+	local function shouldBlockManualMovement()
+		if State.isTerminated or State.flingFreecamEnabled then
+			return false
+		end
+		return (State.FlingActive == true) and (State.flingStandbyActive ~= true)
+	end
+
+	local function shouldHoldInPlaceWhenNoTarget()
+		if State.isTerminated or State.flingFreecamEnabled then
+			return false
+		end
+		return (State.FlingActive == true) and (State.flingStandbyActive == true)
+	end
+
+	local function restoreManualMovement(hum)
+		local targetHum = hum or moveLockState.hookedHum
+		if targetHum and targetHum.Parent then
+			pcall(function()
+				if moveLockState.savedWalkSpeed ~= nil then targetHum.WalkSpeed = moveLockState.savedWalkSpeed end
+				if moveLockState.savedJumpPower ~= nil then targetHum.JumpPower = moveLockState.savedJumpPower end
+				if moveLockState.savedJumpHeight ~= nil then targetHum.JumpHeight = moveLockState.savedJumpHeight end
+				if moveLockState.savedAutoRotate ~= nil then targetHum.AutoRotate = moveLockState.savedAutoRotate end
+			end)
+		end
+		moveLockState.locked = false
+		moveLockState.savedWalkSpeed = nil
+		moveLockState.savedJumpPower = nil
+		moveLockState.savedJumpHeight = nil
+		moveLockState.savedAutoRotate = nil
+		moveLockState.hookedHum = nil
+	end
+
+	local function releaseStandbyHold(char, hum)
+		local root = standbyHoldState.hookedRoot or getFlingDriveRoot(char, hum)
+		if root and root:IsA("BasePart") and root.Parent then
+			pcall(function()
+				root.Anchored = (standbyHoldState.savedAnchored ~= nil) and standbyHoldState.savedAnchored or false
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				root.Velocity = Vector3.zero
+				root.RotVelocity = Vector3.zero
+			end)
+		end
+		standbyHoldState.active = false
+		standbyHoldState.anchorCf = nil
+		standbyHoldState.hookedRoot = nil
+		standbyHoldState.savedAnchored = nil
+	end
+
+	local function syncOmniFlingStandbyHold()
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = getFlingDriveRoot(char, hum)
+
+		if shouldHoldInPlaceWhenNoTarget() and char and hum and root and root:IsA("BasePart") then
+			if not standbyHoldState.active or standbyHoldState.hookedRoot ~= root then
+				if standbyHoldState.hookedRoot and standbyHoldState.hookedRoot ~= root then
+					releaseStandbyHold(char, hum)
+				end
+				standbyHoldState.active = true
+				standbyHoldState.hookedRoot = root
+				standbyHoldState.savedAnchored = root.Anchored
+				standbyHoldState.anchorCf = (typeof(env.OldPos) == "CFrame") and env.OldPos or root.CFrame
+			end
+			local holdCf = standbyHoldState.anchorCf or root.CFrame
+			pcall(function()
+				root.Anchored = true
+				root.CFrame = holdCf
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				root.Velocity = Vector3.zero
+				root.RotVelocity = Vector3.zero
+			end)
+		elseif standbyHoldState.active then
+			releaseStandbyHold(char, hum)
+		end
+	end
+
+	local function syncOmniFlingMovementLock()
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if shouldBlockManualMovement() and hum and hum.Parent then
+			if not moveLockState.locked or moveLockState.hookedHum ~= hum then
+				if moveLockState.hookedHum and moveLockState.hookedHum ~= hum then
+					restoreManualMovement(moveLockState.hookedHum)
+				end
+				moveLockState.locked = true
+				moveLockState.hookedHum = hum
+				moveLockState.savedWalkSpeed = hum.WalkSpeed
+				moveLockState.savedJumpPower = hum.JumpPower
+				moveLockState.savedJumpHeight = hum.JumpHeight
+				moveLockState.savedAutoRotate = hum.AutoRotate
+			end
+			pcall(function()
+				hum.WalkSpeed = 0
+				hum.JumpPower = 0
+				hum.JumpHeight = 0
+				hum.AutoRotate = false
+				if not State.flingSweepingTarget then
+					hum:Move(Vector3.zero, false)
+				end
+			end)
+		elseif moveLockState.locked then
+			restoreManualMovement(hum)
+		end
+		syncOmniFlingStandbyHold()
+	end
+
+	Fn.syncOmniFlingStandbyHold = syncOmniFlingStandbyHold
+	Fn.syncOmniFlingMovementLock = syncOmniFlingMovementLock
+
+	trackConnection(RunService.RenderStepped:Connect(function()
+		if State.isTerminated then return end
+		syncOmniFlingMovementLock()
+	end))
+
+	trackConnection(LocalPlayer.CharacterAdded:Connect(function()
+		moveLockState.locked = false
+		moveLockState.savedWalkSpeed = nil
+		moveLockState.savedJumpPower = nil
+		moveLockState.savedJumpHeight = nil
+		moveLockState.savedAutoRotate = nil
+		moveLockState.hookedHum = nil
+		standbyHoldState.active = false
+		standbyHoldState.anchorCf = nil
+		standbyHoldState.hookedRoot = nil
+		standbyHoldState.savedAnchored = nil
+	end))
+end
+
+-- Fling Control Logic (yields while OmniFling is active to avoid velocity tug-of-war)
+do
+	local ctrlConn = nil
+	local jumpConn = nil
+	local lastJumpTimestamp = 0
+	local lastBurstTimestamp = 0
+	local activeBurstUntil = 0
+	local burstDirection = Vector3.zero
+	local burstSpinVec = Vector3.zero
+
+	local function canFlingCtrlOverride()
+		return State.flingControlEnabled and not State.FlingActive and not State.flingFreecamEnabled and not State.isTerminated
+	end
+
+	local function findNearestBiasTarget(rootPos, lookDir)
+		if not State.flingAimAssist or not isFiniteVector3(rootPos) then
+			return nil
+		end
+		local bestPos = nil
+		local bestScore = math.huge
+
+		for _, targetData in pairs(SelectedTargets) do
+			local model = targetData and targetData.Model
+			local hum = targetData and targetData.Humanoid
+			if model and model.Parent and not isSelfCharacter(model, hum) then
+				local tRoot = getCharacterRoot(model)
+				if tRoot and tRoot:IsA("BasePart") and isFiniteVector3(tRoot.Position) then
+					local predPos = isAnyPredictorActive() and predictor:Predict(tRoot, 0.04) or tRoot.Position
+					local delta = predPos - rootPos
+					local dist = delta.Magnitude
+					if dist > 0.1 and dist <= 60 then
+						local align = 1
+						if isFiniteVector3(lookDir) and lookDir.Magnitude > 0.05 then
+							align = math.max(0.15, 1.2 - (delta.Unit:Dot(lookDir.Unit) * 0.5))
+						end
+						local score = dist * align
+						if score < bestScore then
+							bestScore = score
+							bestPos = predPos
+						end
+					end
+				end
+			end
+		end
+
+		if not bestPos then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer and plr.Character then
+					local tRoot = getCharacterRoot(plr.Character)
+					if tRoot and tRoot:IsA("BasePart") and isFiniteVector3(tRoot.Position) then
+						local predPos = isAnyPredictorActive() and predictor:Predict(tRoot, 0.04) or tRoot.Position
+						local delta = predPos - rootPos
+						local dist = delta.Magnitude
+						if dist > 0.1 and dist <= 28 and dist < bestScore then
+							bestScore = dist
+							bestPos = predPos
+						end
+					end
+				end
+			end
+		end
+
+		return bestPos
+	end
+
+	local function computeLeanVector(baseDir, rootCf)
+		local leanAmt = math.clamp(tonumber(State.flingLeanAmount) or 1.0, 0.1, 3.0)
+		local mode = State.flingLeanMode or "Up"
+		local upVec = Vector3.new(0, 1, 0)
+		local fwdVec = Vector3.new(rootCf.LookVector.X, 0, rootCf.LookVector.Z)
+		fwdVec = (fwdVec.Magnitude > 1e-4) and fwdVec.Unit or Vector3.new(0, 0, -1)
+
+		local result = baseDir
+		if mode == "Up" then
+			result = result + (upVec * 0.65 * leanAmt)
+		elseif mode == "Forward" then
+			result = result + (fwdVec * 0.65 * leanAmt)
+		elseif mode == "Both" then
+			result = result + ((upVec * 0.45 + fwdVec * 0.45) * leanAmt)
+		end
+
+		return (result.Magnitude > 1e-4) and result.Unit or upVec
+	end
+
+	local function triggerFlingCtrlBurst(sourceDir, rootPart, humanoid)
+		if not canFlingCtrlOverride() then return end
+		if not rootPart or not rootPart:IsA("BasePart") or rootPart.Anchored then return end
+
+		local now = os.clock()
+		if (now - lastBurstTimestamp) < FlingConfig.CtrlCooldown then
+			return
+		end
+		lastBurstTimestamp = now
+		activeBurstUntil = now + FlingConfig.CtrlBurstDuration
+
+		local dir = (typeof(sourceDir) == "Vector3" and sourceDir.Magnitude > 1e-4)
+			and sourceDir.Unit
+			or rootPart.CFrame.LookVector
+
+		local biasPos = findNearestBiasTarget(rootPart.Position, dir)
+		if biasPos then
+			local toTarget = biasPos - rootPart.Position
+			if toTarget.Magnitude > 0.1 then
+				local steer = math.clamp(tonumber(State.flingSteerWeight) or 1, 0.1, 3)
+				dir = (dir + (toTarget.Unit * 0.85 * steer)).Unit
+			end
+		end
+
+		burstDirection = computeLeanVector(dir, rootPart.CFrame)
+		local spinRate = math.clamp(tonumber(State.flingSpinSpeed) or 85, 15, 320)
+		burstSpinVec = Vector3.new(spinRate * 0.45, spinRate, spinRate * 0.35)
+
+		local launchSpeed = math.clamp(tonumber(State.flingLaunchSpeed) or 145, 20, 320)
+		pcall(function()
+			rootPart.AssemblyLinearVelocity = burstDirection * launchSpeed
+			rootPart.AssemblyAngularVelocity = burstSpinVec
+		end)
+
+		local standUpDelay = math.clamp(tonumber(State.flingStandUpDelay) or 0.22, 0.05, 3.0)
+		if humanoid and humanoid.Parent then
+			task.delay(standUpDelay, function()
+				if State.isTerminated or not humanoid or not humanoid.Parent then return end
+				pcall(function()
+					if humanoid:GetState() ~= Enum.HumanoidStateType.Dead then
+						humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+					end
+				end)
+			end)
+		end
+	end
+
+	local function hookCharacterFlingControl(char)
+		if ctrlConn then ctrlConn:Disconnect() ctrlConn = nil end
+		if jumpConn then jumpConn:Disconnect() jumpConn = nil end
+		if not char or not State.flingControlEnabled then return end
+
+		local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+		local root = getCharacterRoot(char)
+
+		if hum then
+			jumpConn = trackConnection(hum.Jumping:Connect(function(isJumping)
+				if not isJumping or not canFlingCtrlOverride() then return end
+				local now = os.clock()
+				local wasRecentJump = (now - lastJumpTimestamp) <= FlingConfig.CtrlJumpTriggerWindow
+				lastJumpTimestamp = now
+
+				local curRoot = getCharacterRoot(LocalPlayer.Character)
+				if not curRoot then return end
+
+				local biasPos = findNearestBiasTarget(curRoot.Position, curRoot.CFrame.LookVector)
+				local boostDir = biasPos and ((biasPos - curRoot.Position).Unit + Vector3.new(0, 0.55, 0)).Unit
+					or (curRoot.CFrame.LookVector + Vector3.new(0, 0.75, 0)).Unit
+
+				if wasRecentJump then
+					triggerFlingCtrlBurst(boostDir, curRoot, hum)
+				else
+					pcall(function()
+						local launchSpeed = math.clamp(tonumber(State.flingLaunchSpeed) or 145, 20, 320) * 0.65
+						curRoot.AssemblyLinearVelocity = boostDir * launchSpeed
+						curRoot.AssemblyAngularVelocity = Vector3.new(0, math.clamp(tonumber(State.flingSpinSpeed) or 85, 15, 320) * 0.65, 0)
+					end)
+				end
+			end))
+		end
+
+		if root and root:IsA("BasePart") then
+			ctrlConn = trackConnection(root.Touched:Connect(function(hit)
+				if not canFlingCtrlOverride() then return end
+				if not hit or not hit:IsA("BasePart") or hit.Anchored then return end
+				if hit:IsDescendantOf(char) then return end
+
+				local hitModel = hit:FindFirstAncestorOfClass("Model")
+				local hitHum = hitModel and hitModel:FindFirstChildOfClass("Humanoid")
+				if hitModel and isSelfCharacter(hitModel, hitHum) then return end
+
+				if (hit.Position - root.Position).Magnitude <= FlingConfig.CtrlBumpRadius then
+					local pushDir = hit.Position - root.Position
+					if pushDir.Magnitude < 1e-3 then
+						pushDir = root.CFrame.LookVector
+					end
+					triggerFlingCtrlBurst(pushDir, root, hum)
+				end
+			end))
+		end
+	end
+
+	local function syncFlingControlUI()
+		setToggleButtonVisual(
+			UI.flingCtrlToggleBtn,
+			State.flingControlEnabled,
+			"OmniFling Bump + TripleJump Fling: ON",
+			"OmniFling Bump + TripleJump Fling: OFF",
+			Theme.TextWhite,
+			Theme.TextWhite
+		)
+	end
+
+	Fn.stopFlingControl = function()
+		State.flingControlEnabled = false
+		activeBurstUntil = 0
+		if ctrlConn then ctrlConn:Disconnect() ctrlConn = nil end
+		if jumpConn then jumpConn:Disconnect() jumpConn = nil end
+		syncFlingControlUI()
+	end
+
+	Fn.startFlingControl = function()
+		if State.isTerminated then return end
+		State.flingControlEnabled = true
+		syncFlingControlUI()
+		if LocalPlayer.Character then
+			hookCharacterFlingControl(LocalPlayer.Character)
+		end
+	end
+
+	trackConnection(RunService.Heartbeat:Connect(function()
+		if not canFlingCtrlOverride() then
+			activeBurstUntil = 0
+			return
+		end
+		if os.clock() <= activeBurstUntil then
+			local root = getCharacterRoot(LocalPlayer.Character)
+			if root and root:IsA("BasePart") and not root.Anchored then
+				local launchSpeed = math.clamp(tonumber(State.flingLaunchSpeed) or 145, 20, 320)
+				pcall(function()
+					root.AssemblyLinearVelocity = burstDirection * launchSpeed
+					root.AssemblyAngularVelocity = burstSpinVec
+				end)
+			end
+		end
+	end))
+
+	trackConnection(LocalPlayer.CharacterAdded:Connect(function(newChar)
+		if State.isTerminated or not State.flingControlEnabled then return end
+		task.defer(function()
+			hookCharacterFlingControl(newChar)
+		end)
+	end))
+
+	UI.flingCtrlToggleBtn.MouseButton1Click:Connect(function()
+		if State.flingControlEnabled then Fn.stopFlingControl() else Fn.startFlingControl() end
+	end)
+
+	UI.flingAimAssistBtn.MouseButton1Click:Connect(function()
+		State.flingAimAssist = not State.flingAimAssist
+		setToggleButtonVisual(
+			UI.flingAimAssistBtn,
+			State.flingAimAssist,
+			"Target Bias Assist: ON",
+			"Target Bias Assist: OFF"
+		)
+	end)
+
+	UI.flingLeanModeBtn.MouseButton1Click:Connect(function()
+		local curIdx = 1
+		for idx, modeName in ipairs(FlingLeanModes) do
+			if modeName == State.flingLeanMode then
+				curIdx = idx
+				break
+			end
+		end
+		State.flingLeanMode = FlingLeanModes[(curIdx % #FlingLeanModes) + 1]
+		UI.flingLeanModeBtn.Text = "Lean Bias: " .. State.flingLeanMode:upper()
+		UI.flingLeanModeBtn.TextColor3 = Theme.TextWhite
+		UI.flingLeanModeBtn.BackgroundColor3 = Theme.BgActive
+	end)
+
+	UI.flingLeanAmountBox.FocusLost:Connect(function()
+		local val = tonumber(UI.flingLeanAmountBox.Text)
+		if isFiniteNumber(val) and val > 0 then
+			State.flingLeanAmount = math.clamp(val, 0.1, 3.0)
+		end
+		UI.flingLeanAmountBox.Text = string.format("%.2f", State.flingLeanAmount)
+	end)
+
+	UI.flingSpinBox.FocusLost:Connect(function()
+		local val = tonumber(UI.flingSpinBox.Text)
+		if isFiniteNumber(val) and val > 0 then
+			State.flingSpinSpeed = math.clamp(val, 15, 320)
+		end
+		UI.flingSpinBox.Text = tostring(State.flingSpinSpeed)
+	end)
+
+	UI.flingLaunchBox.FocusLost:Connect(function()
+		local val = tonumber(UI.flingLaunchBox.Text)
+		if isFiniteNumber(val) and val > 0 then
+			State.flingLaunchSpeed = math.clamp(val, 20, 320)
+		end
+		UI.flingLaunchBox.Text = tostring(State.flingLaunchSpeed)
+	end)
+
+	UI.flingStandUpBox.FocusLost:Connect(function()
+		local val = tonumber(UI.flingStandUpBox.Text)
+		if isFiniteNumber(val) and val > 0 then
+			State.flingStandUpDelay = math.clamp(val, 0.05, 3.0)
+		end
+		UI.flingStandUpBox.Text = string.format("%.2f", State.flingStandUpDelay)
+	end)
+end
+
+-- Mobile + Desktop Freecam Controller (0 WalkSpeed + 0 JumpPower/JumpHeight while active)
+local freecamController = {
+	active = false,
+	cframe = nil,
+	yaw = 0,
+	pitch = 0,
+	rightLookHeld = false,
+	activeTouchId = nil,
+	lastPointerPos = nil,
+	avatarAnchorLocked = false,
+	avatarAnchorCFrame = nil,
+	savedWalkSpeed = nil,
+	savedJumpPower = nil,
+	savedJumpHeight = nil,
+	savedAutoRotate = nil,
+	savedRootAnchored = nil
+}
+
+local function restoreFreecamAvatarLock(char)
+	local targetChar = char or LocalPlayer.Character
+	local hum = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
+	local root = getCharacterRoot(targetChar)
+
+	if hum and hum.Parent then
+		pcall(function()
+			if freecamController.savedWalkSpeed ~= nil then hum.WalkSpeed = freecamController.savedWalkSpeed end
+			if freecamController.savedJumpPower ~= nil then hum.JumpPower = freecamController.savedJumpPower end
+			if freecamController.savedJumpHeight ~= nil then hum.JumpHeight = freecamController.savedJumpHeight end
+			if freecamController.savedAutoRotate ~= nil then hum.AutoRotate = freecamController.savedAutoRotate end
+			hum.PlatformStand = false
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+	end
+
+	if root and root:IsA("BasePart") and root.Parent then
+		pcall(function()
+			root.Anchored = (freecamController.savedRootAnchored ~= nil) and freecamController.savedRootAnchored or false
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end)
+	end
+
+	freecamController.avatarAnchorLocked = false
+	freecamController.avatarAnchorCFrame = nil
+	freecamController.savedWalkSpeed = nil
+	freecamController.savedJumpPower = nil
+	freecamController.savedJumpHeight = nil
+	freecamController.savedAutoRotate = nil
+	freecamController.savedRootAnchored = nil
+end
+
+local function syncFreecamAvatarLock()
+	local shouldLock = State.flingFreecamEnabled and not State.isTerminated and not State.FlingActive
+	if shouldLock then
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = getCharacterRoot(char)
+		if char and hum and root and root:IsA("BasePart") then
+			if not freecamController.avatarAnchorLocked then
+				freecamController.avatarAnchorLocked = true
+				freecamController.avatarAnchorCFrame = root.CFrame
+				freecamController.savedWalkSpeed = hum.WalkSpeed
+				freecamController.savedJumpPower = hum.JumpPower
+				freecamController.savedJumpHeight = hum.JumpHeight
+				freecamController.savedAutoRotate = hum.AutoRotate
+				freecamController.savedRootAnchored = root.Anchored
+			end
+			local anchorCf = freecamController.avatarAnchorCFrame or root.CFrame
+			pcall(function()
+				hum.WalkSpeed = 0
+				hum.JumpPower = 0
+				hum.JumpHeight = 0
+				hum.AutoRotate = false
+				root.Anchored = true
+				root.CFrame = anchorCf
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+			end)
+			zeroCharacterAssemblyMotion(char)
+		end
+	elseif freecamController.avatarAnchorLocked then
+		restoreFreecamAvatarLock(LocalPlayer.Character)
+	end
+end
+
+Fn.syncFreecamAvatarLock = syncFreecamAvatarLock
+
+trackConnection(LocalPlayer.CharacterAdded:Connect(function(newChar)
+	freecamController.avatarAnchorLocked = false
+	freecamController.avatarAnchorCFrame = nil
+	freecamController.savedWalkSpeed = nil
+	freecamController.savedJumpPower = nil
+	freecamController.savedJumpHeight = nil
+	freecamController.savedAutoRotate = nil
+	freecamController.savedRootAnchored = nil
+	if State.flingFreecamEnabled and not State.isTerminated then
+		task.defer(function()
+			if newChar and newChar.Parent then
+				syncFreecamAvatarLock()
+			end
+		end)
+	end
+end))
+
+local function isPositionOverGui(pos)
+	if not pos or not mainWindow or not mainWindow.Visible then return false end
+	local mPos = mainWindow.AbsolutePosition
+	local mSize = mainWindow.AbsoluteSize
+	return pos.X >= mPos.X and pos.X <= (mPos.X + mSize.X) and pos.Y >= mPos.Y and pos.Y <= (mPos.Y + mSize.Y)
+end
+
+local function syncFlingCameraMode()
+	local cam = getActiveCamera()
+	if not cam then return end
+
+	local shouldFreecam = State.flingFreecamEnabled and not State.isTerminated
+	if shouldFreecam then
+		syncFreecamAvatarLock()
+		if not freecamController.active then
+			freecamController.active = true
+			local startCf = freecamController.cframe or cam.CFrame
+			local _, yRot, xRot = startCf:ToEulerAnglesYXZ()
+			freecamController.yaw = yRot
+			freecamController.pitch = math.clamp(xRot, math.rad(-85), math.rad(85))
+			freecamController.cframe = CFrame.fromEulerAnglesYXZ(freecamController.pitch, freecamController.yaw, 0) + startCf.Position
+			freecamController.lastPointerPos = nil
+			freecamController.activeTouchId = nil
+		end
+		pcall(function()
+			LocalPlayer.CameraMinZoomDistance = 0.5
+			LocalPlayer.CameraMaxZoomDistance = State.forceThirdPersonNoclipCamEnabled and 99999 or 128
+			LocalPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = freecamController.cframe
+		end)
+	else
+		if freecamController.avatarAnchorLocked then
+			restoreFreecamAvatarLock(LocalPlayer.Character)
+		end
+		freecamController.active = false
+		freecamController.rightLookHeld = false
+		freecamController.activeTouchId = nil
+		freecamController.lastPointerPos = nil
+		pcall(function()
+			if State.forceThirdPersonNoclipCamEnabled then
+				LocalPlayer.CameraMode = Enum.CameraMode.Classic
+				LocalPlayer.CameraMaxZoomDistance = 99999
+				LocalPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+			else
+				LocalPlayer.CameraMaxZoomDistance = originalCameraSettings.CameraMaxZoomDistance
+				LocalPlayer.CameraMinZoomDistance = originalCameraSettings.CameraMinZoomDistance
+				LocalPlayer.DevCameraOcclusionMode = originalCameraSettings.DevCameraOcclusionMode
+			end
+			cam.CameraType = Enum.CameraType.Custom
+		end)
+		restoreCameraToLocalHumanoid(false)
+	end
+end
+
+Fn.syncFlingCameraMode = syncFlingCameraMode
+
+local function computeFreecamMovementVector(rotCf, humanoid)
+	local forward = rotCf.LookVector
+	local right = rotCf.RightVector
+	local moveVec = Vector3.zero
+
+	if UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then
+		moveVec = moveVec + forward
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down) then
+		moveVec = moveVec - forward
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) or UserInputService:IsKeyDown(Enum.KeyCode.Right) then
+		moveVec = moveVec + right
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left) then
+		moveVec = moveVec - right
+	end
+
+	if humanoid and humanoid.Parent then
+		local okMove, humMoveDir = pcall(function() return humanoid.MoveDirection end)
+		if okMove and typeof(humMoveDir) == "Vector3" and humMoveDir.Magnitude > 0.05 then
+			local flatDir = Vector3.new(humMoveDir.X, 0, humMoveDir.Z)
+			if flatDir.Magnitude > 1e-4 then
+				flatDir = flatDir.Unit
+				local camFlatRight = Vector3.new(right.X, 0, right.Z)
+				camFlatRight = (camFlatRight.Magnitude > 1e-4) and camFlatRight.Unit or Vector3.new(1, 0, 0)
+				local camFlatForward = Vector3.new(forward.X, 0, forward.Z)
+				camFlatForward = (camFlatForward.Magnitude > 1e-4) and camFlatForward.Unit or camFlatRight:Cross(Vector3.new(0, 1, 0)).Unit
+
+				local fwdAmount = flatDir:Dot(camFlatForward)
+				local rightAmount = flatDir:Dot(camFlatRight)
+				moveVec = moveVec + (forward * fwdAmount) + (right * rightAmount)
+			end
+		end
+	end
+
+	if UserInputService:IsKeyDown(Enum.KeyCode.E) or UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+		moveVec = moveVec + Vector3.new(0, 1, 0)
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.Q) or UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+		moveVec = moveVec - Vector3.new(0, 1, 0)
+	end
+
+	return moveVec
+end
+
+do
+	local function stepPointerLook(input, sensScale)
+		local delta = input.Delta
+		if delta.Magnitude < 1e-4 and freecamController.lastPointerPos then
+			delta = input.Position - freecamController.lastPointerPos
+		end
+		freecamController.yaw = freecamController.yaw - (delta.X * FlingConfig.FreecamLookSensitivity * sensScale)
+		freecamController.pitch = math.clamp(
+			freecamController.pitch - (delta.Y * FlingConfig.FreecamLookSensitivity * sensScale),
+			math.rad(-85),
+			math.rad(85)
+		)
+		freecamController.lastPointerPos = input.Position
+	end
+
+	trackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if State.isTerminated or not freecamController.active then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			freecamController.rightLookHeld = true
+			freecamController.lastPointerPos = input.Position
+		elseif input.UserInputType == Enum.UserInputType.Touch and not gameProcessed and not isPositionOverGui(input.Position) then
+			if freecamController.activeTouchId == nil then
+				freecamController.activeTouchId = input
+				freecamController.lastPointerPos = input.Position
+			end
+		end
+	end))
+
+	trackConnection(UserInputService.InputChanged:Connect(function(input)
+		if State.isTerminated or not freecamController.active then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement then
+			if freecamController.rightLookHeld or (UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter) then
+				stepPointerLook(input, 1.0)
+			else
+				freecamController.lastPointerPos = input.Position
+			end
+		elseif input.UserInputType == Enum.UserInputType.Touch and input == freecamController.activeTouchId then
+			stepPointerLook(input, 1.15)
+		end
+	end))
+
+	trackConnection(UserInputService.InputEnded:Connect(function(input)
+		if State.isTerminated then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			freecamController.rightLookHeld = false
+			freecamController.lastPointerPos = nil
+		elseif input.UserInputType == Enum.UserInputType.Touch and input == freecamController.activeTouchId then
+			freecamController.activeTouchId = nil
+			freecamController.lastPointerPos = nil
+		end
+	end))
+
+	trackConnection(RunService.RenderStepped:Connect(function(dt)
+		if State.isTerminated then return end
+		local cam = getActiveCamera()
+		if not cam then return end
+		local safeDt = math.clamp(dt or (1 / 60), 1 / 240, 0.05)
+
+		if State.flingFreecamEnabled then
+			syncFreecamAvatarLock()
+			if not freecamController.active then
+				syncFlingCameraMode()
+			end
+
+			local rotCf = CFrame.fromEulerAnglesYXZ(freecamController.pitch, freecamController.yaw, 0)
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local moveVec = computeFreecamMovementVector(rotCf, hum)
+
+			local speed = FlingConfig.FreecamMoveSpeed
+			if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift) then
+				speed = speed * FlingConfig.FreecamBoostMultiplier
+			end
+
+			local nextPos = (freecamController.cframe and freecamController.cframe.Position or cam.CFrame.Position)
+			if moveVec.Magnitude > 1e-4 then
+				local clampedDir = moveVec.Magnitude > 1 and moveVec.Unit or moveVec
+				nextPos = nextPos + (clampedDir * speed * safeDt)
+			end
+
+			local updatedCf = rotCf + nextPos
+			freecamController.cframe = updatedCf
+			pcall(function()
+				LocalPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+				cam.CameraType = Enum.CameraType.Scriptable
+				cam.CFrame = updatedCf
+			end)
+		elseif freecamController.active or freecamController.avatarAnchorLocked then
+			syncFlingCameraMode()
+		end
+	end))
+end
+
+-- Throttled Render Loop (Metrics updated every 0.25s + Overlay Layer Guard)
+do
+	local lastStatsUpdate = 0
+	local lastOverlayGuard = 0
+
+	trackConnection(RunService.RenderStepped:Connect(function(dt)
+		if State.isTerminated then return end
+		local now = tick()
+
+		if (now - lastOverlayGuard) >= 1.0 then
+			lastOverlayGuard = now
+			enforceOverlayLayering()
+		end
+
+		if (now - lastStatsUpdate) >= 0.25 then
+			lastStatsUpdate = now
+			local fps = dt > 0 and math.floor(1 / dt) or 60
+			UI.topBarFpsLabel.Text = "FPS: " .. fps
+			UI.topBarFpsLabel.TextColor3 = fps >= 50 and Theme.TextWhite or (fps >= 30 and Theme.AccentSilver or Theme.TextMuted)
+
+			if mainWindow.Visible and statsContainer.Visible and statLabels["Name"] then
+				pcall(function()
+					local char = LocalPlayer.Character
+					local hum = char and char:FindFirstChildOfClass("Humanoid")
+					local root = getCharacterRoot(char)
+
+					statLabels["Name"].Text = LocalPlayer.Name
+					statLabels["Health"].Text = hum and string.format("%d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "N/A"
+					local vel = root and root.AssemblyLinearVelocity or Vector3.new()
+					statLabels["Speed (Studs/s)"].Text = string.format("%.1f studs/s", math.sqrt(vel.X * vel.X + vel.Z * vel.Z))
+					statLabels["WalkSpeed"].Text = hum and tostring(math.floor(hum.WalkSpeed)) or "N/A"
+					local jumpVal = 0
+					if hum then
+						local ok, val = pcall(function() return hum.UseJumpPower and hum.JumpPower or hum.JumpHeight end)
+						jumpVal = ok and (val or 0) or (hum.JumpPower or 0)
+					end
+					statLabels["JumpHeight"].Text = string.format("%.1f", jumpVal)
+					local stateName = "Unknown"
+					if hum then
+						pcall(function() stateName = hum:GetState().Name end)
+					end
+					statLabels["Status"].Text = stateName
+					statLabels["Weight (kg)"].Text = string.format("%d kg", State.cachedSelfWeightKg)
+					statLabels["Gravity"].Text = string.format("%.1f", Workspace.Gravity)
+					local pos = root and root.Position or Vector3.new()
+					statLabels["Coordinates"].Text = string.format("%d, %d, %d", math.round(pos.X), math.round(pos.Y), math.round(pos.Z))
+				end)
+			end
+		end
+	end))
+end
+
+-- ESP System (Neon / Team-Coded)
+local function createESPForModel(model)
+	if State.isTerminated or espCache[model] or isSelfCharacter(model, nil) then return end
+
+	local espFolder = Instance.new("Folder")
+	espFolder.Name = "ESPContainerFolder"
+	espFolder.Parent = screenGui
+
+	local initialColor, initialFill, initialTextColor, initialStrokeColor = getEspPaletteForModel(model)
+
+	local boxLines = {}
+	for i = 1, 4 do
+		local line = Instance.new("Frame")
+		line.BackgroundColor3 = initialColor
+		line.BorderSizePixel = 0
+		line.Visible = false
+		line.Parent = espFolder
+		boxLines[i] = line
+	end
+
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Size = UDim2.new(2, 0, 0, 16)
+	nameLabel.AnchorPoint = Vector2.new(0.5, 1)
+	nameLabel.Font = Enum.Font.GothamBold
+	nameLabel.TextSize = 11
+	nameLabel.TextColor3 = initialTextColor
+	nameLabel.TextStrokeTransparency = 0.35
+	nameLabel.TextStrokeColor3 = initialStrokeColor
+	nameLabel.TextXAlignment = Enum.TextXAlignment.Center
+	nameLabel.Parent = espFolder
+
+	local healthBarBg = Instance.new("Frame")
+	healthBarBg.Size = UDim2.new(0, 3, 0, 0)
+	healthBarBg.BackgroundColor3 = Theme.BgDark
+	healthBarBg.BorderSizePixel = 0
+	healthBarBg.Visible = false
+	healthBarBg.Parent = espFolder
+
+	local healthBarFill = Instance.new("Frame")
+	healthBarFill.Size = UDim2.new(1, 0, 1, 0)
+	healthBarFill.BackgroundColor3 = initialColor
+	healthBarFill.BorderSizePixel = 0
+	healthBarFill.Parent = healthBarBg
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "KhilasksBodyPartHighlight"
+	highlight.Adornee = model
+	highlight.FillColor = initialFill
+	highlight.FillTransparency = 0.35
+	highlight.OutlineColor = initialColor
+	highlight.OutlineTransparency = 0
+	highlight.Enabled = false
+	pcall(function() highlight.Parent = model end)
+
+	espCache[model] = {
+		Folder = espFolder,
+		BoxLines = boxLines,
+		NameLabel = nameLabel,
+		HealthBarBg = healthBarBg,
+		HealthBarFill = healthBarFill,
+		Highlight = highlight,
+		CachedMassKg = getModelMassKg(model),
+		LastEspColor = initialColor
+	}
+end
+
+local function removeESPForModel(model)
+	local data = espCache[model]
+	if data then
+		if data.Folder then pcall(function() data.Folder:Destroy() end) end
+		if data.Highlight then pcall(function() data.Highlight:Destroy() end) end
+		espCache[model] = nil
+	end
+end
+
+local function seedWorkspaceHumanoids()
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("Humanoid") and obj.Parent then
+			registerHumanoidModel(obj)
+			if not isSelfCharacter(obj.Parent, obj) then
+				createESPForModel(obj.Parent)
+			end
+		end
+	end
+end
+
+task.spawn(seedWorkspaceHumanoids)
+
+trackConnection(Workspace.DescendantAdded:Connect(function(descendant)
+	if State.isTerminated then return end
+	if descendant:IsA("Humanoid") and descendant.Parent then
+		registerHumanoidModel(descendant)
+		if not isSelfCharacter(descendant.Parent, descendant) then
+			createESPForModel(descendant.Parent)
+		end
+	elseif descendant:IsA("Model") then
+		local hum = descendant:FindFirstChildOfClass("Humanoid")
+		if hum then
+			registerHumanoidModel(hum)
+		end
+	end
+end))
+
+trackConnection(Workspace.DescendantRemoving:Connect(function(descendant)
+	if State.isTerminated then return end
+	if descendant:IsA("Humanoid") then
+		unregisterHumanoidModel(descendant)
+		if descendant.Parent then
+			removeESPForModel(descendant.Parent)
+		end
+	elseif descendant:IsA("Model") then
+		trackedHumanoids[descendant] = nil
+		removeESPForModel(descendant)
+	end
+end))
+
+do
+	local cornersBuffer = table.create(8)
+	trackConnection(RunService.RenderStepped:Connect(function()
+		if State.isTerminated or not State.humEspEnabled then return end
+		local cam = getActiveCamera()
+		if not cam then return end
+
+		local localChar = LocalPlayer.Character
+		local localRoot = getCharacterRoot(localChar)
+		local localPos = localRoot and localRoot.Position or cam.CFrame.Position
+
+		for model, data in pairs(espCache) do
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local rootPart = getCharacterRoot(model)
+
+			if not isSelfCharacter(model, hum) and model.Parent and hum and rootPart and hum.Health > 0 and not isModelAnchoredForESP(model, hum) then
+				local espColor, fillCol, textColor, strokeColor = getEspPaletteForModel(model)
+
+				if data.LastEspColor ~= espColor then
+					data.LastEspColor = espColor
+					pcall(function()
+						if data.Highlight then
+							data.Highlight.FillColor = fillCol
+							data.Highlight.OutlineColor = espColor
+						end
+					end)
+					data.NameLabel.TextColor3 = textColor
+					data.HealthBarFill.BackgroundColor3 = espColor
+					data.NameLabel.TextStrokeColor3 = strokeColor
+					for _, line in ipairs(data.BoxLines) do line.BackgroundColor3 = espColor end
+				end
+
+				if data.Highlight then pcall(function() data.Highlight.Enabled = true end) end
+
+				local cf, size
+				local okBox = pcall(function() cf, size = model:GetBoundingBox() end)
+				if not okBox or not cf or not size then
+					cf, size = rootPart.CFrame, rootPart.Size
+				end
+				if isAnyPredictorActive() then
+					local predPos = predictor:Predict(rootPart, 0)
+					if isFiniteVector3(predPos) then
+						cf = CFrame.new(predPos) * (cf - cf.Position)
+					end
+				end
+				cf = cf + Vector3.new(0, 2, 0)
+				local hX, hY, hZ = size.X / 2, size.Y / 2, size.Z / 2
+
+				cornersBuffer[1] = cf * Vector3.new(-hX, -hY, -hZ)
+				cornersBuffer[2] = cf * Vector3.new(hX, -hY, -hZ)
+				cornersBuffer[3] = cf * Vector3.new(hX, hY, -hZ)
+				cornersBuffer[4] = cf * Vector3.new(-hX, hY, -hZ)
+				cornersBuffer[5] = cf * Vector3.new(-hX, -hY, hZ)
+				cornersBuffer[6] = cf * Vector3.new(hX, -hY, hZ)
+				cornersBuffer[7] = cf * Vector3.new(hX, hY, hZ)
+				cornersBuffer[8] = cf * Vector3.new(-hX, hY, hZ)
+
+				local minX, minY = math.huge, math.huge
+				local maxX, maxY = -math.huge, -math.huge
+				local onScreenCount = 0
+
+				for i = 1, 8 do
+					local screenPos, onScreen = cam:WorldToViewportPoint(cornersBuffer[i])
+					if onScreen then onScreenCount = onScreenCount + 1 end
+					if screenPos.X < minX then minX = screenPos.X end
+					if screenPos.X > maxX then maxX = screenPos.X end
+					if screenPos.Y < minY then minY = screenPos.Y end
+					if screenPos.Y > maxY then maxY = screenPos.Y end
+				end
+
+				if onScreenCount > 0 then
+					local boxW, boxH = maxX - minX, maxY - minY
+					local lines = data.BoxLines
+
+					lines[1].Size = UDim2.new(0, boxW, 0, 1.5)
+					lines[1].Position = UDim2.new(0, minX, 0, minY)
+					lines[1].Visible = true
+
+					lines[2].Size = UDim2.new(0, boxW, 0, 1.5)
+					lines[2].Position = UDim2.new(0, minX, 0, maxY)
+					lines[2].Visible = true
+
+					lines[3].Size = UDim2.new(0, 1.5, 0, boxH)
+					lines[3].Position = UDim2.new(0, minX, 0, minY)
+					lines[3].Visible = true
+
+					lines[4].Size = UDim2.new(0, 1.5, 0, boxH)
+					lines[4].Position = UDim2.new(0, maxX, 0, minY)
+					lines[4].Visible = true
+
+					data.NameLabel.Position = UDim2.new(0, minX + (boxW / 2), 0, minY - 3)
+					local predTag = State.pingHitboxPredictorEnabled and " [LAG PRED]" or ""
+					data.NameLabel.Text = string.format("%s | HP: %d | %dkg | %dm%s", model.Name, math.floor(hum.Health), data.CachedMassKg or 0, math.floor((localPos - rootPart.Position).Magnitude), predTag)
+					data.NameLabel.Visible = true
+
+					local maxHp = math.max(hum.MaxHealth, 1)
+					local healthPercent = math.clamp(hum.Health / maxHp, 0, 1)
+					data.HealthBarBg.Size = UDim2.new(0, 3, 0, boxH)
+					data.HealthBarBg.Position = UDim2.new(0, minX - 6, 0, minY)
+					data.HealthBarFill.Size = UDim2.new(1, 0, healthPercent, 0)
+					data.HealthBarFill.Position = UDim2.new(0, 0, 1 - healthPercent, 0)
+					data.HealthBarBg.Visible = true
+				else
+					for _, line in ipairs(data.BoxLines) do line.Visible = false end
+					data.NameLabel.Visible = false
+					data.HealthBarBg.Visible = false
+				end
+			else
+				if data.Highlight then pcall(function() data.Highlight.Enabled = false end) end
+				for _, line in ipairs(data.BoxLines) do line.Visible = false end
+				data.NameLabel.Visible = false
+				data.HealthBarBg.Visible = false
+			end
+		end
+	end))
+end
+
+UI.debugButton.MouseButton1Click:Connect(function()
+	for model, _ in pairs(espCache) do removeESPForModel(model) end
+	espCache = {}
+	table.clear(trackedHumanoids)
+	seedWorkspaceHumanoids()
+	if Fn.RefreshTargetLists then Fn.RefreshTargetLists(true) end
+	notify("Khilasks ESP Cache Rebuilt", "ESP & target lists refreshed.", 2)
+end)
+
+-- Target List UI & Button Bindings
+local function getTargetKey(model)
+	return tostring(model)
+end
+
+local function pruneSelfFromSelectedTargets()
+	for key, targetData in pairs(SelectedTargets) do
+		local model = targetData and targetData.Model
+		local hum = targetData and targetData.Humanoid
+		if not model or isSelfCharacter(model, hum) then
+			SelectedTargets[key] = nil
+		end
+	end
+end
+
+local function resolveReferenceOrigin(anchorCFrame)
+	if typeof(anchorCFrame) == "CFrame" then return anchorCFrame.Position end
+	if typeof(env.OldPos) == "CFrame" then return env.OldPos.Position end
+	local cam = getActiveCamera()
+	local localRoot = getCharacterRoot(LocalPlayer.Character)
+	return localRoot and localRoot.Position or (cam and cam.CFrame.Position or Vector3.new())
+end
+
+local function isValidAnyHumanoidModel(charModel, hum)
+	if not charModel or not charModel.Parent or not hum or not hum.Parent then return false end
+	if isSelfCharacter(charModel, hum) then return false end
+	if hum.Health <= 0 then return false end
+	if isTargetAnchored(charModel, hum) or isTargetNoCollision(charModel, hum) then return false end
+	return getCharacterRoot(charModel) ~= nil
+end
+
+local function getPartSpeed(part)
+	if not part or not part:IsA("BasePart") then return 0 end
+	local vel = Vector3.zero
+	pcall(function() vel = part.AssemblyLinearVelocity end)
+	if not isFiniteVector3(vel) then vel = part.Velocity end
+	return isFiniteVector3(vel) and vel.Magnitude or 0
+end
+
+local function computeTargetPriorityScore(entry, now)
+	local cdUntil = recentlyFlingedUntil[entry.Key] or 0
+	local cooldownPenalty = (now < cdUntil) and 120 or 0
+	local speedPenalty = (entry.Speed or 0) * 0.45
+	return (entry.Distance or math.huge) + speedPenalty + cooldownPenalty
+end
+
+local function collectAllValidHumanoids(anchorCFrame, allowFullWorkspaceScan)
+	local allTargets = {}
+	local seenModels = {}
+	local refPos = resolveReferenceOrigin(anchorCFrame)
+	local now = os.clock()
+
+	local function considerModel(charModel, explicitHum)
+		if not charModel or not charModel.Parent or seenModels[charModel] then return end
+		local hum = explicitHum or charModel:FindFirstChildOfClass("Humanoid")
+		if not isValidAnyHumanoidModel(charModel, hum) then return end
+
+		local rootPart = getCharacterRoot(charModel)
+		if not rootPart then return end
+
+		seenModels[charModel] = true
+		trackedHumanoids[charModel] = hum
+		if isAnyPredictorActive() then
+			predictor:UpdateSample(rootPart, now)
+		end
+		local entry = {
+			Key = getTargetKey(charModel),
+			Name = charModel.Name,
+			Model = charModel,
+			Humanoid = hum,
+			RootPart = rootPart,
+			Distance = (refPos - rootPart.Position).Magnitude,
+			Speed = getPartSpeed(rootPart),
+			IsPlayer = Players:GetPlayerFromCharacter(charModel) ~= nil,
+			Tag = ""
+		}
+		entry.Score = computeTargetPriorityScore(entry, now)
+		table.insert(allTargets, entry)
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			considerModel(plr.Character, nil)
+		end
+	end
+
+	for charModel, hum in pairs(trackedHumanoids) do
+		if not charModel.Parent or not hum or not hum.Parent then
+			trackedHumanoids[charModel] = nil
+		else
+			considerModel(charModel, hum)
+		end
+	end
+
+	for charModel, _ in pairs(espCache) do
+		considerModel(charModel, nil)
+	end
+
+	if allowFullWorkspaceScan then
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("Humanoid") and obj.Parent then
+				considerModel(obj.Parent, obj)
+			end
+		end
+	end
+
+	return allTargets
+end
+
+local function GetCategorizedTargets(anchorCFrame, allowFullScan)
+	pruneSelfFromSelectedTargets()
+	local playerTargets, entityTargets = {}, {}
+	local allTargets = collectAllValidHumanoids(anchorCFrame, allowFullScan)
+
+	for _, entry in ipairs(allTargets) do
+		if entry.IsPlayer then
+			table.insert(playerTargets, entry)
+		else
+			table.insert(entityTargets, entry)
+		end
+	end
+
+	local sortFunc = State.targetNearestEnabled
+		and function(a, b)
+			if a.Score ~= b.Score then return a.Score < b.Score end
+			return a.Name:lower() < b.Name:lower()
+		end
+		or function(a, b)
+			return a.Name:lower() < b.Name:lower()
+		end
+
+	table.sort(playerTargets, sortFunc)
+	table.sort(entityTargets, sortFunc)
+
+	return playerTargets, entityTargets
+end
+
+local function pickNearestHumanoidTarget(anchorCFrame)
+	local now = os.clock()
+	local allCandidates = collectAllValidHumanoids(anchorCFrame, false)
+	if #allCandidates == 0 then
+		allCandidates = collectAllValidHumanoids(anchorCFrame, true)
+	end
+	if #allCandidates == 0 then return nil end
+
+	local selectedCandidates = {}
+	for _, entry in ipairs(allCandidates) do
+		if SelectedTargets[entry.Key] ~= nil then
+			table.insert(selectedCandidates, entry)
+		end
+	end
+
+	local pool = (#selectedCandidates > 0) and selectedCandidates or allCandidates
+
+	local function rankPool(list, respectCooldown)
+		local best = nil
+		local bestScore = math.huge
+		for _, item in ipairs(list) do
+			local cdUntil = recentlyFlingedUntil[item.Key] or 0
+			if not respectCooldown or now >= cdUntil then
+				local score = item.Score or computeTargetPriorityScore(item, now)
+				if score < bestScore then
+					bestScore = score
+					best = item
+				end
+			end
+		end
+		return best
+	end
+
+	return rankPool(pool, true) or rankPool(pool, false)
+end
+
+local function setRowSelectedVisual(targetKey, isSelected)
+	local cb = TargetCheckboxes[targetKey]
+	if not cb then return end
+	if cb.Checkmark then
+		cb.Checkmark.Visible = isSelected
+		cb.Checkmark.TextColor3 = Theme.TextWhite
+	end
+	if cb.Checkbox then cb.Checkbox.BackgroundColor3 = isSelected and Theme.BgActive or Theme.BgDark end
+	if cb.Entry then cb.Entry.BackgroundColor3 = isSelected and Theme.BgButton or Theme.BgCard end
+end
+
+local function toggleTargetSelection(targetData)
+	if not targetData or not targetData.Model or isSelfCharacter(targetData.Model, targetData.Humanoid) then
+		return
+	end
+	local key = getTargetKey(targetData.Model)
+	local shouldSelect = SelectedTargets[key] == nil
+	SelectedTargets[key] = shouldSelect and targetData or nil
+	setRowSelectedVisual(key, shouldSelect)
+	if Fn.UpdateFlingStatus then Fn.UpdateFlingStatus() end
+end
+
+local function getOrderedActiveTargets(anchorCFrame)
+	pruneSelfFromSelectedTargets()
+	local refPos = resolveReferenceOrigin(anchorCFrame)
+	local now = os.clock()
+	local ordered = {}
+
+	if State.targetNearestEnabled then
+		local nearest = pickNearestHumanoidTarget(anchorCFrame)
+		if nearest then
+			table.insert(ordered, nearest)
+			return ordered
+		end
+	end
+
+	for key, targetEntry in pairs(SelectedTargets) do
+		local model = targetEntry and targetEntry.Model
+		local hum = (targetEntry and targetEntry.Humanoid and targetEntry.Humanoid.Parent and targetEntry.Humanoid)
+			or (model and model:FindFirstChildOfClass("Humanoid"))
+		if isValidAnyHumanoidModel(model, hum) then
+			local rootPart = getCharacterRoot(model)
+			local item = {
+				Key = key,
+				Name = targetEntry.Name or model.Name,
+				Model = model,
+				Humanoid = hum,
+				RootPart = rootPart,
+				Distance = rootPart and (refPos - rootPart.Position).Magnitude or math.huge,
+				Speed = getPartSpeed(rootPart),
+				Tag = targetEntry.Tag or ""
+			}
+			item.Score = computeTargetPriorityScore(item, now)
+			table.insert(ordered, item)
+		else
+			SelectedTargets[key] = nil
+			setRowSelectedVisual(key, false)
+		end
+	end
+
+	table.sort(ordered, function(a, b)
+		if a.Score ~= b.Score then return a.Score < b.Score end
+		return a.Name:lower() < b.Name:lower()
+	end)
+
+	return ordered
+end
+
+Fn.UpdateFlingStatus = function()
+	pruneSelfFromSelectedTargets()
+	local ordered = getOrderedActiveTargets()
+	local count = #ordered
+	local camSuffix = State.flingFreecamEnabled and " [FREECAM]" or (State.FlingActive and " [TARGET CAM]" or "")
+	local prioSuffix = State.targetNearestEnabled and " [NEAREST]" or ""
+	local predSuffix = ""
+	if State.adaptiveNetSpeedPredictorEnabled then
+		predSuffix = string.format(" [PING:%dms]", math.floor(getEstimatedPingSeconds() * 1000))
+	elseif State.pingHitboxPredictorEnabled then
+		predSuffix = string.format(" [PING:%dms]", math.floor(getEstimatedPingSeconds() * 1000))
+	end
+
+	if State.FlingActive then
+		local standbyTag = State.flingStandbyActive and " [PATROL/STANDBY]" or ""
+		local headName = (ordered[1] and ordered[1].Name) or ""
+		local modePrefix = State.flingStandbyActive
+			and (State.targetNearestEnabled and "OmniFling Patrol: Waiting for Target" or "OmniFling Standby: Waiting for Targets")
+			or (State.targetNearestEnabled
+				and (headName ~= "" and string.format("OmniFling Active: %s", headName) or "OmniFling Active: Smart Target")
+				or string.format("OmniFling Active (%d selected)", count))
+		UI.flingStatusLabel.Text = modePrefix .. standbyTag .. prioSuffix .. predSuffix .. camSuffix
+		UI.flingStatusLabel.TextColor3 = Theme.TextWhite
+	else
+		local idlePrefix = State.targetNearestEnabled
+			and (ordered[1] and string.format("Smart Target: %s (%dm)", ordered[1].Name, math.floor(ordered[1].Distance)) or "Smart Priority: ON")
+			or string.format("Selected Targets: %d", count)
+		UI.flingStatusLabel.Text = idlePrefix .. predSuffix .. camSuffix
+		UI.flingStatusLabel.TextColor3 = (State.targetNearestEnabled or isAnyPredictorActive()) and Theme.TextWhite or Theme.TextSilver
+	end
+end
+
+local function PopulateList(scrollFrame, targets, filterText, isPlayer)
+	for _, child in pairs(scrollFrame:GetChildren()) do child:Destroy() end
+
+	local yPos = 4
+	local trimmedFilter = filterText:match("^%s*(.-)%s*$") or ""
+	for _, targetData in ipairs(targets) do
+		if not isSelfCharacter(targetData.Model, targetData.Humanoid) and (trimmedFilter == "" or string.find(targetData.Name:lower(), trimmedFilter, 1, true)) then
+			local targetKey = getTargetKey(targetData.Model)
+			local isSelected = SelectedTargets[targetKey] ~= nil
+
+			local entry = Instance.new("Frame")
+			entry.Size = UDim2.new(1, -6, 0, 24)
+			entry.Position = UDim2.new(0, 3, 0, yPos)
+			entry.BackgroundColor3 = isSelected and Theme.BgButton or Theme.BgCard
+			entry.BackgroundTransparency = 0.12
+			entry.BorderSizePixel = 0
+			entry.Parent = scrollFrame
+			addCorner(entry, 3)
+
+			local checkbox = Instance.new("Frame")
+			checkbox.Size = UDim2.new(0, 16, 0, 16)
+			checkbox.Position = UDim2.new(0, 4, 0.5, -8)
+			checkbox.BackgroundColor3 = isSelected and Theme.BgActive or Theme.BgDark
+			checkbox.BorderSizePixel = 0
+			checkbox.Parent = entry
+			addCorner(checkbox, 3)
+			addStroke(checkbox, 1, Theme.StrokeSubtle, 0.5)
+
+			local checkmark = Instance.new("TextLabel")
+			checkmark.Size = UDim2.new(1, 0, 1, 0)
+			checkmark.BackgroundTransparency = 1
+			checkmark.Text = "✓"
+			checkmark.TextColor3 = Theme.TextWhite
+			checkmark.TextSize = 11
+			checkmark.Font = Enum.Font.GothamBold
+			checkmark.Visible = isSelected
+			checkmark.Parent = checkbox
+
+			local distText = targetData.Distance ~= math.huge and string.format(" [%dm]", math.floor(targetData.Distance)) or ""
+			local nameLab = Instance.new("TextLabel")
+			nameLab.Size = UDim2.new(1, -24, 1, 0)
+			nameLab.Position = UDim2.new(0, 24, 0, 0)
+			nameLab.BackgroundTransparency = 1
+			nameLab.Text = targetData.Name .. distText
+			nameLab.TextColor3 = isPlayer and Theme.PlayerText or Theme.NpcText
+			nameLab.TextSize = 10
+			nameLab.Font = Enum.Font.GothamSemibold
+			nameLab.TextXAlignment = Enum.TextXAlignment.Left
+			if not isPlayer then
+				nameLab.TextStrokeTransparency = 0.4
+				nameLab.TextStrokeColor3 = Theme.NpcStroke
+			end
+			nameLab.Parent = entry
+
+			local clickBtn = Instance.new("TextButton")
+			clickBtn.Size = UDim2.new(1, 0, 1, 0)
+			clickBtn.BackgroundTransparency = 1
+			clickBtn.Text = ""
+			clickBtn.ZIndex = 2
+			clickBtn.Parent = entry
+
+			clickBtn.MouseButton1Click:Connect(function()
+				toggleTargetSelection(targetData)
+			end)
+
+			TargetCheckboxes[targetKey] = {
+				Entry = entry,
+				Checkbox = checkbox,
+				Checkmark = checkmark
+			}
+			yPos = yPos + 26
+		end
+	end
+	scrollFrame.CanvasSize = UDim2.new(0, 0, 0, yPos + 4)
+end
+
+Fn.RefreshTargetLists = function(allowFullScan)
+	if State.isTerminated then return end
+	TargetCheckboxes = {}
+	local pTargets, eTargets = GetCategorizedTargets(nil, allowFullScan == true)
+	local filterText = UI.searchBox.Text:lower()
+	PopulateList(playerScrollFrame, pTargets, filterText, true)
+	PopulateList(entityScrollFrame, eTargets, filterText, false)
+end
+
+UI.searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	Fn.RefreshTargetLists(false)
+end)
+
+UI.targetNearestBtn.MouseButton1Click:Connect(function()
+	State.targetNearestEnabled = not State.targetNearestEnabled
+	setToggleButtonVisual(
+		UI.targetNearestBtn,
+		State.targetNearestEnabled,
+		"Auto-Target Nearest Only: ON",
+		"Auto-Target Nearest Only: OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+	Fn.RefreshTargetLists(false)
+	Fn.UpdateFlingStatus()
+end)
+
+local function setFilteredTargetsSelected(listGetter, shouldSelect)
+	local targets = listGetter()
+	local filterText = (UI.searchBox.Text:lower():match("^%s*(.-)%s*$")) or ""
+	for _, targetData in ipairs(targets) do
+		if not isSelfCharacter(targetData.Model, targetData.Humanoid) and (not shouldSelect or filterText == "" or string.find(targetData.Name:lower(), filterText, 1, true)) then
+			local key = getTargetKey(targetData.Model)
+			SelectedTargets[key] = shouldSelect and targetData or nil
+			setRowSelectedVisual(key, shouldSelect)
+		end
+	end
+	Fn.UpdateFlingStatus()
+end
+
+selectAllPlayersBtn.MouseButton1Click:Connect(function()
+	setFilteredTargetsSelected(function() return (GetCategorizedTargets(nil, false)) end, true)
+end)
+
+deselectAllPlayersBtn.MouseButton1Click:Connect(function()
+	setFilteredTargetsSelected(function() return (GetCategorizedTargets(nil, false)) end, false)
+end)
+
+selectAllEntitiesBtn.MouseButton1Click:Connect(function()
+	setFilteredTargetsSelected(function() local _, e = GetCategorizedTargets(nil, false); return e end, true)
+end)
+
+deselectAllEntitiesBtn.MouseButton1Click:Connect(function()
+	setFilteredTargetsSelected(function() local _, e = GetCategorizedTargets(nil, false); return e end, false)
+end)
+
+-- OmniFling implementation with ping/adaptive hitbox prediction, stall bailout & multi-part sweep
+local function resolveTargetParts(targetRef)
+	local tCharacter = nil
+	local tHumanoid = nil
+
+	if typeof(targetRef) == "Instance" then
+		if targetRef:IsA("Player") then
+			tCharacter = targetRef.Character
+		elseif targetRef:IsA("Model") then
+			tCharacter = targetRef
+			tHumanoid = targetRef:FindFirstChildOfClass("Humanoid")
+		elseif targetRef:IsA("Humanoid") then
+			tHumanoid = targetRef
+			tCharacter = targetRef.Parent
+		end
+	elseif type(targetRef) == "table" then
+		if targetRef.Model and targetRef.Model.Parent then
+			tCharacter = targetRef.Model
+		elseif targetRef.Humanoid and targetRef.Humanoid.Parent then
+			tHumanoid = targetRef.Humanoid
+			tCharacter = targetRef.Humanoid.Parent
+		elseif targetRef.Name then
+			local plr = Players:FindFirstChild(targetRef.Name)
+			if plr and plr.Character then
+				tCharacter = plr.Character
+			else
+				for charModel, hum in pairs(trackedHumanoids) do
+					if charModel.Parent and charModel.Name == targetRef.Name then
+						tCharacter = charModel
+						tHumanoid = hum
+						break
+					end
+				end
+			end
+		end
+	end
+
+	if not tCharacter or not tCharacter.Parent then return nil end
+	tHumanoid = tHumanoid or tCharacter:FindFirstChildOfClass("Humanoid")
+	if not tHumanoid or not tHumanoid.Parent or tHumanoid.Health <= 0 then return nil end
+
+	local tRootPart = tHumanoid.RootPart or getCharacterRoot(tCharacter)
+	local tTorso = tCharacter:FindFirstChild("UpperTorso") or tCharacter:FindFirstChild("Torso")
+	local tHead = tCharacter:FindFirstChild("Head")
+	local accessory = tCharacter:FindFirstChildOfClass("Accessory")
+	local handle = accessory and accessory:FindFirstChild("Handle")
+
+	local contactParts = {}
+	for _, p in ipairs({ tRootPart, tTorso, tHead, handle }) do
+		if p and p:IsA("BasePart") and p.Parent then
+			table.insert(contactParts, p)
+		end
+	end
+
+	return {
+		Character = tCharacter,
+		Humanoid = tHumanoid,
+		RootPart = tRootPart,
+		Torso = tTorso,
+		Head = tHead,
+		Handle = handle,
+		ContactParts = contactParts
+	}
+end
+
+local function SkidFling(targetRef, runToken)
+	if State.isTerminated or not State.FlingActive or runToken ~= State.flingRunToken then return end
+
+	local targetInfo = resolveTargetParts(targetRef)
+	if not targetInfo then return end
+
+	local TCharacter = targetInfo.Character
+	local THumanoid = targetInfo.Humanoid
+	local TRootPart = targetInfo.RootPart
+	local contactParts = targetInfo.ContactParts
+
+	if isSelfCharacter(TCharacter, THumanoid) then return end
+
+	local Character = LocalPlayer.Character
+	local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+	local driveRoot, isVehicleDrive = getFlingDriveRoot(Character, Humanoid)
+	if not Character or not Humanoid or not driveRoot then return end
+
+	local targetKey = getTargetKey(TCharacter)
+
+	if driveRoot.Velocity.Magnitude < 50 then
+		env.OldPos = driveRoot.CFrame
+	end
+
+	if THumanoid and THumanoid.Sit and not State.seatedFlingEnabled then
+		recentlyFlingedUntil[targetKey] = os.clock() + FlingConfig.TargetSwitchCooldown
+		return
+	end
+
+	if #contactParts == 0 then return end
+
+	State.flingSweepingTarget = true
+	if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+	if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+	if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+	lockCameraToOmniFlingTarget(TCharacter, THumanoid, State.flingFreecamEnabled)
+	if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+
+	local function shouldBailEarly()
+		if State.isTerminated or not State.FlingActive or runToken ~= State.flingRunToken then return true end
+		if not TCharacter or not TCharacter.Parent or not THumanoid or not THumanoid.Parent or THumanoid.Health <= 0 then return true end
+		if isTargetAnchored(TCharacter, THumanoid) or isTargetNoCollision(TCharacter, THumanoid) then return true end
+		local checkPart = TRootPart or contactParts[1]
+		if not checkPart or not checkPart.Parent then return true end
+		return false
+	end
+
+	local function getAdaptiveLeadPoint(basePart)
+		local pos = basePart.Position
+		if isAnyPredictorActive() then
+			local predPos, vel = predictor:Predict(basePart, FlingConfig.LeadTimeSeconds * 0.5)
+			local minSpeed = State.adaptiveNetSpeedPredictorEnabled and 1.0 or 1.5
+			if isFiniteVector3(predPos) and (isFiniteVector3(vel) and vel.Magnitude >= minSpeed) then
+				return predPos
+			end
+			return pos
+		end
+
+		local vel = Vector3.zero
+		pcall(function() vel = basePart.AssemblyLinearVelocity end)
+		if not isFiniteVector3(vel) then vel = basePart.Velocity end
+		local speed = isFiniteVector3(vel) and vel.Magnitude or 0
+		if speed < 2 then return pos end
+		local leadScale = math.clamp(FlingConfig.LeadTimeSeconds + (speed / 240) * 0.1, 0.02, 0.38)
+		local predicted = pos + vel * leadScale
+		return isFiniteVector3(predicted) and predicted or pos
+	end
+
+	local function driveAssemblyAt(basePart, offsetVec, angCf)
+		if shouldBailEarly() or not driveRoot or not driveRoot.Parent then return end
+		local aimPos = getAdaptiveLeadPoint(basePart) + offsetVec
+		local goalCf = CFrame.new(aimPos) * angCf
+		applyAssemblyCfAndFlingVelocity(Character, Humanoid, goalCf)
+	end
+
+	local function sweepContactParts()
+		local deadline = os.clock() + FlingConfig.MaxTargetFlingSeconds
+		local angle = 0
+		local stepIdx = 0
+		local noImpulseTicks = 0
+		local peakTargetSpeed = 0
+
+		while os.clock() < deadline and not shouldBailEarly() do
+			stepIdx = stepIdx + 1
+			local activePart = contactParts[((stepIdx - 1) % #contactParts) + 1]
+			if activePart and activePart.Parent then
+				if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+				if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+				lockCameraToOmniFlingTarget(TCharacter, THumanoid, State.flingFreecamEnabled)
+				local curTargetSpeed = getPartSpeed(activePart)
+				if curTargetSpeed > peakTargetSpeed then peakTargetSpeed = curTargetSpeed end
+
+				angle = (angle + 115) % 360
+				local moveDir = Vector3.zero
+				pcall(function() moveDir = THumanoid.MoveDirection end)
+				local ySign = (stepIdx % 2 == 0) and -1.35 or 1.35
+				local offset = Vector3.new(0, ySign, 0) + (moveDir * 1.5)
+				local rot = CFrame.Angles(math.rad(angle), math.rad(angle * 0.65), math.rad(stepIdx * 45))
+				driveAssemblyAt(activePart, offset, rot)
+
+				local postSpeed = getPartSpeed(activePart)
+				if postSpeed > peakTargetSpeed then peakTargetSpeed = postSpeed end
+
+				if peakTargetSpeed < FlingConfig.StallMinSpeedDelta then
+					noImpulseTicks = noImpulseTicks + 1
+					if noImpulseTicks >= FlingConfig.StallBailAfterTicks then break end
+				else
+					noImpulseTicks = 0
+				end
+			end
+			task.wait()
+		end
+	end
+
+	pcall(function() Workspace.FallenPartsDestroyHeight = 0 / 0 end)
+
+	local bv = Instance.new("BodyVelocity")
+	bv.Parent = driveRoot
+	bv.Velocity = Vector3.zero
+	bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+
+	if not isVehicleDrive then
+		pcall(function() Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+	end
+
+	sweepContactParts()
+
+	recentlyFlingedUntil[targetKey] = os.clock() + FlingConfig.TargetSwitchCooldown
+
+	pcall(function() bv:Destroy() end)
+	pcall(function() Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
+	restoreCameraToLocalHumanoid(State.flingFreecamEnabled)
+
+	if env.OldPos and driveRoot and driveRoot.Parent and Character and Character.Parent and Humanoid and Humanoid.Parent then
+		local returnStart = os.clock()
+		repeat
+			if State.isTerminated or runToken ~= State.flingRunToken or (os.clock() - returnStart) > 0.45 then break end
+			local returnCf = env.OldPos * CFrame.new(0, 0.5, 0)
+			pcall(function()
+				driveRoot.CFrame = returnCf
+				if not isVehicleDrive and Character.PrimaryPart then
+					Character:SetPrimaryPartCFrame(returnCf)
+				end
+				if not isVehicleDrive then
+					Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+				end
+			end)
+			zeroCharacterAssemblyMotion(Character)
+			if isVehicleDrive then
+				pcall(function()
+					driveRoot.AssemblyLinearVelocity = Vector3.zero
+					driveRoot.AssemblyAngularVelocity = Vector3.zero
+				end)
+			end
+			task.wait()
+		until not driveRoot or not driveRoot.Parent or (driveRoot.Position - env.OldPos.Position).Magnitude < 25
+		zeroCharacterAssemblyMotion(Character)
+		pcall(function() Workspace.FallenPartsDestroyHeight = env.FPDH end)
+	end
+
+	State.flingSweepingTarget = false
+	if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+	if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+end
+
+Fn.stopFlingController = function()
+	State.flingRunToken = State.flingRunToken + 1
+	State.FlingActive = false
+	State.flingStandbyActive = false
+	State.flingSweepingTarget = false
+	State.activeTargetTag = ""
+	table.clear(recentlyFlingedUntil)
+	if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+	if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+	if Fn.syncOmniFlingStandbyHold then pcall(Fn.syncOmniFlingStandbyHold) end
+	if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+	restoreCameraToLocalHumanoid(State.flingFreecamEnabled)
+
+	pcall(function() Workspace.FallenPartsDestroyHeight = env.FPDH end)
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local driveRoot = getFlingDriveRoot(char, hum)
+	if hum then
+		pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
+	end
+	if driveRoot and driveRoot:IsA("BasePart") and env.OldPos and typeof(env.OldPos) == "CFrame" then
+		pcall(function() driveRoot.CFrame = env.OldPos * CFrame.new(0, 0.5, 0) end)
+	end
+	zeroCharacterAssemblyMotion(char)
+
+	if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+end
+
+Fn.startFlingController = function()
+	if State.isTerminated then return false end
+	if State.FlingActive then return true end
+
+	State.flingRunToken = State.flingRunToken + 1
+	local currentToken = State.flingRunToken
+	State.FlingActive = true
+	if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+
+	local initialTargets = State.targetNearestEnabled and (pickNearestHumanoidTarget() and { true } or {}) or getOrderedActiveTargets()
+	State.flingStandbyActive = (#initialTargets == 0)
+	if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+	if Fn.UpdateFlingStatus then Fn.UpdateFlingStatus() end
+	notify("Started", (#initialTargets > 0) and "OmniFling active" or "OmniFling holding in place until targets are available", 2)
+
+	task.spawn(function()
+		while State.FlingActive and currentToken == State.flingRunToken and not State.isTerminated do
+			if State.targetNearestEnabled then
+				local nearestTarget = pickNearestHumanoidTarget()
+				if nearestTarget then
+					if State.flingStandbyActive then
+						State.flingStandbyActive = false
+						if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+						if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+					end
+					SkidFling(nearestTarget, currentToken)
+					task.wait(0.05)
+				else
+					State.flingSweepingTarget = false
+					if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+					restoreCameraToLocalHumanoid(State.flingFreecamEnabled)
+					if not State.flingStandbyActive then
+						State.flingStandbyActive = true
+						if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+						if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+					end
+					task.wait(0.2)
+				end
+			else
+				local orderedTargets = getOrderedActiveTargets()
+				if #orderedTargets == 0 then
+					State.flingSweepingTarget = false
+					if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+					restoreCameraToLocalHumanoid(State.flingFreecamEnabled)
+					if not State.flingStandbyActive then
+						State.flingStandbyActive = true
+						if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+						if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+					end
+					task.wait(0.2)
+				else
+					if State.flingStandbyActive then
+						State.flingStandbyActive = false
+						if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+						if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+					end
+					for _, targetEntry in ipairs(orderedTargets) do
+						if State.FlingActive and currentToken == State.flingRunToken and not State.isTerminated then
+							SkidFling(targetEntry, currentToken)
+							task.wait(0.08)
+						else
+							break
+						end
+					end
+					task.wait(0.15)
+				end
+			end
+
+			if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+			if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+			if Fn.UpdateFlingStatus then pcall(Fn.UpdateFlingStatus) end
+		end
+
+		State.flingSweepingTarget = false
+		State.flingStandbyActive = false
+		if Fn.syncFlingFreecamGravity then pcall(Fn.syncFlingFreecamGravity) end
+		if Fn.syncFlingSwimStateAndAnim then pcall(Fn.syncFlingSwimStateAndAnim) end
+		if Fn.syncOmniFlingStandbyHold then pcall(Fn.syncOmniFlingStandbyHold) end
+		if Fn.syncOmniFlingMovementLock then pcall(Fn.syncOmniFlingMovementLock) end
+		restoreCameraToLocalHumanoid(State.flingFreecamEnabled)
+		if currentToken == State.flingRunToken and not State.FlingActive and Fn.UpdateFlingStatus then
+			pcall(Fn.UpdateFlingStatus)
+		end
+	end)
+
+	return true
+end
+
+if env.OmniFling and type(env.OmniFling.Stop) == "function" then pcall(env.OmniFling.Stop) end
+if env.KhilasksFling and type(env.KhilasksFling.Stop) == "function" then pcall(env.KhilasksFling.Stop) end
+
+env.OmniFling = {
+	Id = State,
+	Start = Fn.startFlingController,
+	Stop = Fn.stopFlingController
+}
+env.KhilasksFling = env.OmniFling
+
+UI.startFlingBtn.MouseButton1Click:Connect(function() Fn.startFlingController() end)
+UI.stopFlingBtn.MouseButton1Click:Connect(function()
+	Fn.stopFlingController()
+	notify("Stopped", "OmniFling has been stopped", 2)
+end)
+
+task.spawn(function()
+	while screenGui.Parent and not State.isTerminated do
+		if mainWindow.Visible and combatContainer.Visible then
+			Fn.RefreshTargetLists(false)
+		end
+		task.wait(0.5)
+	end
+end)
+
+Fn.RefreshTargetLists(true)
+Fn.UpdateFlingStatus()
+
+-- ESP / Perception Controls
+do
+	local function startPausedScreenRemoval()
+		if Connections.pausedScreen then Connections.pausedScreen:Disconnect() end
+		local acc = 0
+		Connections.pausedScreen = trackConnection(RunService.Heartbeat:Connect(function(dt)
+			if State.isTerminated then return end
+			acc = acc + (isFiniteNumber(dt) and dt or (1 / 60))
+			if acc < 0.25 then return end
+			acc = 0
+			pcall(function()
+				local robloxGui = CoreGui:FindFirstChild("RobloxGui")
+				if robloxGui and robloxGui:FindFirstChild("Modules") and robloxGui.Modules:FindFirstChild("NetworkPauseNotification") then
+					robloxGui.Modules.NetworkPauseNotification:Destroy()
+				end
+				local directPause = CoreGui:FindFirstChild("RobloxNetworkPauseNotification")
+				if directPause then directPause:Destroy() end
+			end)
+		end))
+	end
+
+	local function startNoTexture()
+		if Connections.noTexture then Connections.noTexture:Disconnect() end
+		pcall(function()
+			for _, obj in ipairs(Workspace:GetDescendants()) do
+				if obj:IsA("BasePart") then obj.Material, obj.Reflectance = Enum.Material.SmoothPlastic, 0
+				elseif obj:IsA("Decal") or obj:IsA("Texture") then obj.Transparency = 1
+				elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") then obj.Enabled = false end
+			end
+			Lighting.GlobalShadows, Lighting.FogEnd = false, 9e9
+		end)
+		Connections.noTexture = trackConnection(Workspace.DescendantAdded:Connect(function(obj)
+			if State.isTerminated then return end
+			pcall(function()
+				if obj:IsA("BasePart") then obj.Material, obj.Reflectance = Enum.Material.SmoothPlastic, 0
+				elseif obj:IsA("Decal") or obj:IsA("Texture") then obj.Transparency = 1 end
+			end)
+		end))
+	end
+
+	local function stopNoTexture()
+		if Connections.noTexture then Connections.noTexture:Disconnect() Connections.noTexture = nil end
+		pcall(function()
+			Lighting.GlobalShadows, Lighting.FogEnd = originalLighting.GlobalShadows, originalLighting.FogEnd
+		end)
+	end
+
+	local function startNoFog()
+		if Connections.noFog then Connections.noFog:Disconnect() end
+		local acc = 0.25
+		Connections.noFog = trackConnection(RunService.Heartbeat:Connect(function(dt)
+			if State.isTerminated then return end
+			acc = acc + (isFiniteNumber(dt) and dt or (1 / 60))
+			if acc < 0.25 then return end
+			acc = 0
+			pcall(function()
+				Lighting.FogEnd, Lighting.FogStart = 9e9, 9e9
+				for _, child in ipairs(Lighting:GetChildren()) do
+					if child:IsA("Atmosphere") then child.Density = 0 end
+				end
+			end)
+		end))
+	end
+
+	local function stopNoFog()
+		if Connections.noFog then Connections.noFog:Disconnect() Connections.noFog = nil end
+		pcall(function()
+			Lighting.FogEnd, Lighting.FogStart = originalLighting.FogEnd, originalLighting.FogStart
+		end)
+	end
+
+	local function startFullBright()
+		if Connections.fullBright then Connections.fullBright:Disconnect() end
+		local acc = 0.25
+		Connections.fullBright = trackConnection(RunService.Heartbeat:Connect(function(dt)
+			if State.isTerminated then return end
+			acc = acc + (isFiniteNumber(dt) and dt or (1 / 60))
+			if acc < 0.25 then return end
+			acc = 0
+			pcall(function()
+				Lighting.Brightness, Lighting.ClockTime, Lighting.GlobalShadows, Lighting.OutdoorAmbient = 2, 14, false, Color3.fromRGB(255, 255, 255)
+			end)
+		end))
+	end
+
+	local function stopFullBright()
+		if Connections.fullBright then Connections.fullBright:Disconnect() Connections.fullBright = nil end
+		pcall(function()
+			Lighting.Brightness, Lighting.ClockTime, Lighting.GlobalShadows, Lighting.OutdoorAmbient = originalLighting.Brightness, originalLighting.ClockTime, originalLighting.GlobalShadows, originalLighting.OutdoorAmbient
+		end)
+	end
+
+	Fn.startPausedScreenRemoval = startPausedScreenRemoval
+	Fn.startNoTexture = startNoTexture
+	Fn.stopNoTexture = stopNoTexture
+	Fn.startNoFog = startNoFog
+	Fn.stopNoFog = stopNoFog
+	Fn.startFullBright = startFullBright
+	Fn.stopFullBright = stopFullBright
+
+	startPausedScreenRemoval()
+end
+
+-- Button Bindings
+UI.humEspButton.MouseButton1Click:Connect(function()
+	State.humEspEnabled = not State.humEspEnabled
+	setToggleButtonVisual(
+		UI.humEspButton,
+		State.humEspEnabled,
+		"Player & NPC ESP (Boxes/HP): ON",
+		"Player & NPC ESP (Boxes/HP): OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+	if not State.humEspEnabled then
+		for _, data in pairs(espCache) do
+			if data.Highlight then pcall(function() data.Highlight.Enabled = false end) end
+			for _, line in ipairs(data.BoxLines) do line.Visible = false end
+			if data.NameLabel then data.NameLabel.Visible = false end
+			if data.HealthBarBg then data.HealthBarBg.Visible = false end
+		end
+	end
+end)
+
+UI.espIgnoreAnchoredButton.MouseButton1Click:Connect(function()
+	State.espIgnoreAnchoredEnabled = not State.espIgnoreAnchoredEnabled
+	setToggleButtonVisual(
+		UI.espIgnoreAnchoredButton,
+		State.espIgnoreAnchoredEnabled,
+		"ESP Skip Anchored Targets: ON",
+		"ESP Skip Anchored Targets: OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+end)
+
+UI.pausedScreenButton.MouseButton1Click:Connect(function()
+	State.pausedScreenEnabled = not State.pausedScreenEnabled
+	setToggleButtonVisual(
+		UI.pausedScreenButton,
+		State.pausedScreenEnabled,
+		"Remove Network Pause Popups: ON",
+		"Remove Network Pause Popups: OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+	if State.pausedScreenEnabled then Fn.startPausedScreenRemoval() elseif Connections.pausedScreen then Connections.pausedScreen:Disconnect() end
+end)
+
+UI.noTextureButton.MouseButton1Click:Connect(function()
+	if State.noTextureEnabled then
+		State.noTextureEnabled, State.noTextureClickStep = false, 0
+		UI.noTextureButton.Text, UI.noTextureButton.BackgroundColor3 = "Performance Mode (Flat/No FX): OFF", Theme.BgButton
+		UI.noTextureButton.TextColor3 = Theme.TextSilver
+		Fn.stopNoTexture()
+	else
+		local currentTime = tick()
+		if currentTime - State.lastNoTextureClickTime > 1 then State.noTextureClickStep = 0 end
+		State.lastNoTextureClickTime = currentTime
+		State.noTextureClickStep = State.noTextureClickStep + 1
+		local currentStepId = State.noTextureClickStep
+
+		task.delay(1, function()
+			if not State.noTextureEnabled and State.noTextureClickStep == currentStepId then
+				State.noTextureClickStep = 0
+				UI.noTextureButton.Text = "Performance Mode (Flat/No FX): OFF"
+				UI.noTextureButton.TextColor3 = Theme.TextSilver
+				UI.noTextureButton.BackgroundColor3 = Theme.BgButton
+			end
+		end)
+
+		if State.noTextureClickStep == 1 then
+			UI.noTextureButton.Text, UI.noTextureButton.BackgroundColor3 = "Click again to confirm (1/3)", Theme.BgActive
+			UI.noTextureButton.TextColor3 = Theme.TextWhite
+		elseif State.noTextureClickStep == 2 then
+			UI.noTextureButton.Text, UI.noTextureButton.BackgroundColor3 = "Click once more to apply (2/3)", Theme.BgDanger
+			UI.noTextureButton.TextColor3 = Theme.TextWhite
+		elseif State.noTextureClickStep >= 3 then
+			State.noTextureEnabled, State.noTextureClickStep = true, 0
+			UI.noTextureButton.Text, UI.noTextureButton.BackgroundColor3 = "Performance Mode (Flat/No FX): ON", Theme.BgActive
+			UI.noTextureButton.TextColor3 = Theme.TextWhite
+			Fn.startNoTexture()
+		end
+	end
+end)
+
+UI.noFogButton.MouseButton1Click:Connect(function()
+	State.noFogEnabled = not State.noFogEnabled
+	setToggleButtonVisual(
+		UI.noFogButton,
+		State.noFogEnabled,
+		"Remove Fog & Atmosphere: ON",
+		"Remove Fog & Atmosphere: OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+	if State.noFogEnabled then Fn.startNoFog() else Fn.stopNoFog() end
+end)
+
+UI.fullBrightButton.MouseButton1Click:Connect(function()
+	State.fullBrightEnabled = not State.fullBrightEnabled
+	setToggleButtonVisual(
+		UI.fullBrightButton,
+		State.fullBrightEnabled,
+		"FullBright Lighting: ON",
+		"FullBright Lighting: OFF",
+		Theme.TextWhite,
+		Theme.TextWhite
+	)
+	if State.fullBrightEnabled then Fn.startFullBright() else Fn.stopFullBright() end
+end)
+
+-- UI Window Dragging
+do
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	topBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, input.Position, mainWindow.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+
+	topBar.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	trackConnection(UserInputService.InputChanged:Connect(function()
+		if dragInput and dragging then
+			local delta = dragInput.Position - dragStart
+			mainWindow.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+end
+
+UI.closeButton.MouseButton1Click:Connect(function()
+	mainWindow.Visible = false
+	openButton.Visible = true
+	enforceOverlayLayering()
+end)
+
+openButton.MouseButton1Click:Connect(function()
+	mainWindow.Visible = true
+	openButton.Visible = false
+	enforceOverlayLayering()
+end)
