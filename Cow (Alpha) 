@@ -1,5 +1,5 @@
 -- Target Engine: Roblox Luau (Client Executor / LocalScript)
--- Includes: Box ESP (ignores anchored), Swim, Fly, Inf Zoom / Noclip Cam, 50 Studs Hover, Min 0.5 Studs Hover, Auto Kill (100u Up + 10u X/Z Osc @ 2u/s, No Orbit, No Anchored, No Players), Free-Move Auto Kill Cam (No Players), Auto Shoot (workspace.Musket.ShootEvent + Any Weapon, Living & Unanchored, No Players), Auto Equip Weapon, Combo Pack Toggle, Weapon List & Refresh.
+-- Includes: Box ESP (ignores anchored), Swim, Fly, Inf Zoom / Noclip Cam, 50 Studs Hover, Min 0.5 Studs Hover, Auto Kill (Same Y + Behind Target XZ Osc @ 2u/s, No Orbit, No Anchored, No Players), Free-Move Auto Kill Cam (No Players), Auto Shoot (workspace.Musket.ShootEvent + Any Weapon, Living & Unanchored, No Players), Auto Equip Weapon, Combo Pack Toggle, Weapon List & Refresh.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -135,6 +135,7 @@ local State = {
 	flySpeed = 150,
 	swimSpeed = 45,
 	akHeightOffset = 100,
+	akBehindDistance = 12,
 	akOscMaxStuds = 10,
 	akOscSpeedStudsPerSec = 2
 }
@@ -378,7 +379,7 @@ local flyBtn = makeToggleBtn("Fly: OFF", 3)
 local infCamBtn = makeToggleBtn("Inf Zoom + Noclip Cam: OFF", 4)
 local hover50Btn = makeToggleBtn("50 Studs Hover (Standing): OFF", 5)
 local minHoverBtn = makeToggleBtn("Min 0.5 Studs Hover: OFF", 6)
-local autoKillBtn = makeToggleBtn("Auto Kill (100u Up / 10u XZ Osc): OFF", 7)
+local autoKillBtn = makeToggleBtn("Auto Kill (Same Y / Behind Osc): OFF", 7)
 local akCamBtn = makeToggleBtn("Auto Kill Cam (Free Move): OFF", 8)
 local autoShootBtn = makeToggleBtn("Auto Shoot (Musket / Any): OFF", 9)
 local autoEquipBtn = makeToggleBtn("Auto Equip Weapon: OFF", 10)
@@ -1249,9 +1250,27 @@ local function startAutoShoot()
 	end))
 end
 
--- Auto Kill (Hover at target + height offset, oscillate X and Z within +-10 studs at 2 studs/s; no action when targetless)
+-- Auto Kill (Same Y offset + Behind Target, oscillating X/Z behind target @ 2u/s; no action when targetless)
 local autoKillConn = nil
 local akOscPhase = 0
+
+local function getBehindBasis(targetRoot)
+	local look = targetRoot.CFrame.LookVector
+	local flatLook = Vector3.new(look.X, 0, look.Z)
+	if flatLook.Magnitude < 1e-4 then
+		flatLook = Vector3.new(0, 0, -1)
+	else
+		flatLook = flatLook.Unit
+	end
+	local backVec = -flatLook
+	local rightVec = flatLook:Cross(Vector3.yAxis)
+	if rightVec.Magnitude < 1e-4 then
+		rightVec = Vector3.new(1, 0, 0)
+	else
+		rightVec = rightVec.Unit
+	end
+	return backVec, rightVec
+end
 
 local function refreshHumanoidList()
 	for _, child in ipairs(humScroll:GetChildren()) do
@@ -1367,25 +1386,29 @@ local function startAutoKill()
 		pcall(function() hum.PlatformStand = true end)
 
 		local targetPos = targetRoot.Position
+		local backVec, rightVec = getBehindBasis(targetRoot)
 		local maxOsc = State.akOscMaxStuds
 		local oscSpeed = State.akOscSpeedStudsPerSec
 		akOscPhase = akOscPhase + (dt * (oscSpeed / math.max(maxOsc, 0.001)))
 
-		local oscX = math.sin(akOscPhase) * maxOsc
-		local oscZ = math.cos(akOscPhase) * maxOsc
-		local hoverPos = targetPos + Vector3.new(oscX, State.akHeightOffset, oscZ)
+		local oscSide = math.sin(akOscPhase) * maxOsc
+		local oscBack = State.akBehindDistance + (math.cos(akOscPhase) * maxOsc)
+		local sameY = targetPos.Y + State.akHeightOffset
+		local behindPos = Vector3.new(targetPos.X, sameY, targetPos.Z)
+			+ (backVec * oscBack)
+			+ (rightVec * oscSide)
 
-		local toHover = hoverPos - root.Position
-		local distToHover = toHover.Magnitude
+		local toBehind = behindPos - root.Position
+		local distToBehind = toBehind.Magnitude
 		local speed = math.max(State.flySpeed, 120)
 
-		if distToHover > 1.0 then
-			local step = math.min(speed * dt, distToHover)
-			local nextPos = root.Position + (toHover.Unit * step)
+		if distToBehind > 1.0 then
+			local step = math.min(speed * dt, distToBehind)
+			local nextPos = root.Position + (toBehind.Unit * step)
 			root.CFrame = CFrame.lookAt(nextPos, targetPos)
-			movers.akBv.Velocity = toHover.Unit * math.min(speed, distToHover / math.max(dt, 1 / 60))
+			movers.akBv.Velocity = toBehind.Unit * math.min(speed, distToBehind / math.max(dt, 1 / 60))
 		else
-			root.CFrame = CFrame.lookAt(hoverPos, targetPos)
+			root.CFrame = CFrame.lookAt(behindPos, targetPos)
 			movers.akBv.Velocity = Vector3.zero
 		end
 		movers.akBg.CFrame = CFrame.lookAt(root.Position, targetPos)
@@ -1603,7 +1626,7 @@ end)
 
 autoKillBtn.MouseButton1Click:Connect(function()
 	State.autoKillEnabled = not State.autoKillEnabled
-	setToggleVisual(autoKillBtn, "Auto Kill (100u Up / 10u XZ Osc)", State.autoKillEnabled)
+	setToggleVisual(autoKillBtn, "Auto Kill (Same Y / Behind Osc)", State.autoKillEnabled)
 	if State.autoKillEnabled then startAutoKill() else stopAutoKill() end
 	syncComboVisual()
 end)
@@ -1654,7 +1677,7 @@ comboPackBtn.MouseButton1Click:Connect(function()
 
 	setToggleVisual(swimBtn, "Swim", State.swimEnabled)
 	setToggleVisual(minHoverBtn, "Min 0.5 Studs Hover", State.minHoverEnabled)
-	setToggleVisual(autoKillBtn, "Auto Kill (100u Up / 10u XZ Osc)", State.autoKillEnabled)
+	setToggleVisual(autoKillBtn, "Auto Kill (Same Y / Behind Osc)", State.autoKillEnabled)
 	setToggleVisual(autoShootBtn, "Auto Shoot (Musket / Any)", State.autoShootEnabled)
 	setToggleVisual(autoEquipBtn, "Auto Equip Weapon", State.autoEquipEnabled)
 
