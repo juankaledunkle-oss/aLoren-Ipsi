@@ -1,0 +1,1519 @@
+--!strict
+-- Khilasks UI — Minimal Black & White (Resizable Square Movable, Full Pose Freeze + Self Rig & Gears, Player Mirroring + Occluded Object Images, First-Person Gear Hide & Box ESP)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local SCAN_RADIUS = 100
+local SCAN_INTERVAL = 0.22
+local POOL_SIZE = 48
+local CHAR_POOL_SIZE = 12
+local GEAR_POOL_SIZE = 16
+local OBJECT_IMAGE_POOL_SIZE = 40
+local OCCLUSION_CHECK_INTERVAL = 0.12
+local FIRST_PERSON_DISTANCE_THRESHOLD = 1.75
+local MIN_WINDOW_SIZE = 320
+
+local R6_R15_LIMBS = {
+	"Head",
+	"Torso",
+	"UpperTorso",
+	"LowerTorso",
+	"HumanoidRootPart",
+	"Left Arm",
+	"Right Arm",
+	"Left Leg",
+	"Right Leg",
+	"LeftUpperArm",
+	"LeftLowerArm",
+	"LeftHand",
+	"RightUpperArm",
+	"RightLowerArm",
+	"RightHand",
+	"LeftUpperLeg",
+	"LeftLowerLeg",
+	"LeftFoot",
+	"RightUpperLeg",
+	"RightLowerLeg",
+	"RightFoot",
+}
+
+local UNIT_CORNERS = {
+	Vector3.new(-0.5, -0.5, -0.5),
+	Vector3.new(-0.5, -0.5, 0.5),
+	Vector3.new(-0.5, 0.5, -0.5),
+	Vector3.new(-0.5, 0.5, 0.5),
+	Vector3.new(0.5, -0.5, -0.5),
+	Vector3.new(0.5, -0.5, 0.5),
+	Vector3.new(0.5, 0.5, -0.5),
+	Vector3.new(0.5, 0.5, 0.5),
+}
+
+local Theme = {
+	Bg = Color3.fromRGB(0, 0, 0),
+	Surface = Color3.fromRGB(18, 18, 18),
+	Active = Color3.fromRGB(255, 255, 255),
+	Border = Color3.fromRGB(90, 90, 90),
+	FrameBorder = Color3.fromRGB(180, 180, 180),
+	Text = Color3.fromRGB(255, 255, 255),
+	TextInverted = Color3.fromRGB(0, 0, 0),
+	Muted = Color3.fromRGB(165, 165, 165),
+}
+
+local connections: { RBXScriptConnection } = {}
+local function track(conn: RBXScriptConnection): RBXScriptConnection
+	table.insert(connections, conn)
+	return conn
+end
+
+local function getCamera(): Camera?
+	return Workspace.CurrentCamera or Workspace:FindFirstChildOfClass("Camera")
+end
+
+local function getGuiParent(): Instance?
+	local gethuiFn = (getgenv and getgenv().gethui)
+	if type(gethuiFn) == "function" then
+		local ok, h = pcall(gethuiFn)
+		if ok and typeof(h) == "Instance" then
+			return h
+		end
+	end
+	if pcall(function() return CoreGui:GetChildren() end) then
+		return CoreGui
+	end
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local guiParent = getGuiParent()
+if not guiParent then return end
+
+for _, parent in ipairs({ guiParent, CoreGui }) do
+	pcall(function()
+		for _, child in ipairs(parent:GetChildren()) do
+			if child.Name == "KhilasksGui" then
+				child:Destroy()
+			end
+		end
+	end)
+end
+
+local function border(_parent: GuiObject, _color: Color3?, _thickness: number?)
+	-- Outlines intentionally disabled.
+end
+
+local function makeButton(parent: GuiObject, text: string, order: number, active: boolean?): TextButton
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 30)
+	b.BackgroundColor3 = active and Theme.Active or Theme.Surface
+	b.TextColor3 = active and Theme.TextInverted or Theme.Text
+	b.Font = Enum.Font.Code
+	b.TextSize = 12
+	b.Text = text
+	b.LayoutOrder = order
+	b.BorderSizePixel = 0
+	b.Parent = parent
+	border(b)
+	return b
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "KhilasksGui"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 2147483647
+screenGui.Parent = guiParent
+
+local openButton = Instance.new("TextButton")
+openButton.Size = UDim2.fromOffset(120, 28)
+openButton.Position = UDim2.new(0.5, -60, 0, 20)
+openButton.BackgroundColor3 = Theme.Bg
+openButton.BackgroundTransparency = 0.35
+openButton.TextColor3 = Theme.Muted
+openButton.Font = Enum.Font.Code
+openButton.TextSize = 12
+openButton.Text = "OPEN"
+openButton.Visible = false
+openButton.ZIndex = 200
+openButton.BorderSizePixel = 0
+openButton.Parent = screenGui
+border(openButton, Theme.Muted)
+
+local window = Instance.new("Frame")
+window.Size = UDim2.fromOffset(460, 460)
+window.Position = UDim2.new(0.5, -230, 0.5, -230)
+window.BackgroundColor3 = Theme.Bg
+window.BorderSizePixel = 0
+window.Parent = screenGui
+border(window, Theme.FrameBorder)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = window
+
+local function syncScale()
+	local cam = getCamera()
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local m = math.min(vp.X, vp.Y)
+	uiScale.Scale = (m > 0 and m < 520) and math.clamp(m / 520, 0.7, 1) or 1
+end
+
+local viewportConn: RBXScriptConnection? = nil
+local function bindCameraViewport()
+	if viewportConn then
+		viewportConn:Disconnect()
+		viewportConn = nil
+	end
+	local cam = getCamera()
+	if cam then
+		viewportConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(syncScale)
+	end
+	syncScale()
+end
+
+bindCameraViewport()
+track(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindCameraViewport))
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 28)
+topBar.BackgroundColor3 = Theme.Surface
+topBar.BorderSizePixel = 0
+topBar.Active = true
+topBar.Parent = window
+border(topBar)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -72, 1, 0)
+title.Position = UDim2.fromOffset(8, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.Code
+title.TextSize = 12
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Theme.Text
+title.Text = "KHILASKS"
+title.Parent = topBar
+
+local gearBtn = Instance.new("TextButton")
+gearBtn.Size = UDim2.fromOffset(28, 28)
+gearBtn.Position = UDim2.new(1, -56, 0, 0)
+gearBtn.BackgroundTransparency = 1
+gearBtn.Font = Enum.Font.Code
+gearBtn.TextSize = 14
+gearBtn.TextColor3 = Theme.Text
+gearBtn.Text = "*"
+gearBtn.Parent = topBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(28, 28)
+closeBtn.Position = UDim2.new(1, -28, 0, 0)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Font = Enum.Font.Code
+closeBtn.TextSize = 14
+closeBtn.TextColor3 = Theme.Text
+closeBtn.Text = "X"
+closeBtn.Parent = topBar
+
+local meTab = Instance.new("TextButton")
+meTab.Size = UDim2.new(1, -16, 0, 24)
+meTab.Position = UDim2.fromOffset(8, 34)
+meTab.BackgroundColor3 = Theme.Active
+meTab.TextColor3 = Theme.TextInverted
+meTab.Font = Enum.Font.Code
+meTab.TextSize = 12
+meTab.Text = "ME"
+meTab.BorderSizePixel = 0
+meTab.Parent = window
+border(meTab)
+
+local function makeScroll(visible: boolean): ScrollingFrame
+	local sf = Instance.new("ScrollingFrame")
+	sf.Size = UDim2.new(1, -16, 1, -72)
+	sf.Position = UDim2.fromOffset(8, 64)
+	sf.BackgroundTransparency = 1
+	sf.BorderSizePixel = 0
+	sf.ScrollingDirection = Enum.ScrollingDirection.Y
+	sf.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+	sf.ScrollBarThickness = 4
+	sf.ScrollBarImageColor3 = Theme.FrameBorder
+	sf.CanvasSize = UDim2.new(0, 0, 0, 554)
+	sf.Visible = visible
+	sf.Parent = window
+
+	local list = Instance.new("UIListLayout")
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 6)
+	list.Parent = sf
+	return sf
+end
+
+local mePage = makeScroll(true)
+local settingsPage = makeScroll(false)
+
+-- Me: Nelkoeinc 2-screen camera table + large below-cam freeze space
+local nelkoeBox = Instance.new("Frame")
+nelkoeBox.Size = UDim2.new(1, 0, 0, 232)
+nelkoeBox.BackgroundColor3 = Theme.Surface
+nelkoeBox.BorderSizePixel = 0
+nelkoeBox.LayoutOrder = 1
+nelkoeBox.Parent = mePage
+border(nelkoeBox)
+
+local nelkoeHeader = Instance.new("TextLabel")
+nelkoeHeader.Size = UDim2.new(1, -12, 0, 22)
+nelkoeHeader.Position = UDim2.fromOffset(6, 2)
+nelkoeHeader.BackgroundTransparency = 1
+nelkoeHeader.Font = Enum.Font.Code
+nelkoeHeader.TextSize = 12
+nelkoeHeader.TextXAlignment = Enum.TextXAlignment.Left
+nelkoeHeader.TextColor3 = Theme.Text
+nelkoeHeader.Text = "Nelkoeinc  |  view: 0  |  players: 0  |  gear: 0  |  objImgs: 0"
+nelkoeHeader.Parent = nelkoeBox
+
+local belowCamsSpace = Instance.new("Frame")
+belowCamsSpace.Size = UDim2.new(1, 0, 0, 300)
+belowCamsSpace.BackgroundColor3 = Theme.Surface
+belowCamsSpace.BorderSizePixel = 0
+belowCamsSpace.LayoutOrder = 2
+belowCamsSpace.Parent = mePage
+
+local freeze1 = false
+local freeze2 = false
+local frozenCf1: CFrame? = nil
+local frozenFov1: number? = nil
+local frozenCf2: CFrame? = nil
+local frozenFov2: number? = nil
+
+local function styleFreezeBtn(btn: TextButton, frozen: boolean)
+	btn.BackgroundColor3 = frozen and Theme.Active or Theme.Surface
+	btn.TextColor3 = frozen and Theme.TextInverted or Theme.Text
+	btn.Text = frozen and "FREEZE: ON" or "FREEZE: OFF"
+end
+
+local function makeBelowFreezeBtn(xScale: number, xOffset: number, onToggleFreeze: (TextButton) -> ()): TextButton
+	local panel = Instance.new("Frame")
+	panel.Size = UDim2.new(0.5, -9, 1, -12)
+	panel.Position = UDim2.new(xScale, xOffset, 0, 6)
+	panel.BackgroundColor3 = Theme.Bg
+	panel.BorderSizePixel = 0
+	panel.Parent = belowCamsSpace
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -12, 0, 44)
+	btn.Position = UDim2.new(0, 6, 1, -52)
+	btn.BackgroundColor3 = Theme.Surface
+	btn.TextColor3 = Theme.Text
+	btn.Font = Enum.Font.Code
+	btn.TextSize = 11
+	btn.Text = "FREEZE: OFF"
+	btn.BorderSizePixel = 0
+	btn.Parent = panel
+	track(btn.MouseButton1Click:Connect(function()
+		onToggleFreeze(btn)
+	end))
+
+	return btn
+end
+
+local function makeViewport(xScale: number, label: string): (ViewportFrame, Camera, Frame, Frame)
+	local cell = Instance.new("Frame")
+	cell.Size = UDim2.new(0.5, -9, 1, -30)
+	cell.Position = UDim2.new(xScale, xScale == 0 and 6 or 3, 0, 24)
+	cell.BackgroundColor3 = Theme.Bg
+	cell.BorderSizePixel = 0
+	cell.Parent = nelkoeBox
+	border(cell)
+
+	local vp = Instance.new("ViewportFrame")
+	vp.Size = UDim2.new(1, -4, 1, -22)
+	vp.Position = UDim2.fromOffset(2, 2)
+	vp.BackgroundColor3 = Theme.Bg
+	vp.BorderSizePixel = 0
+	vp.Parent = cell
+
+	local cam = Instance.new("Camera")
+	vp.CurrentCamera = cam
+	cam.Parent = vp
+
+	local overlay = Instance.new("Frame")
+	overlay.Name = "FaceImageOverlay"
+	overlay.Size = UDim2.fromScale(1, 1)
+	overlay.BackgroundTransparency = 1
+	overlay.BorderSizePixel = 0
+	overlay.ClipsDescendants = true
+	overlay.ZIndex = 4
+	overlay.Parent = vp
+
+	local espLayer = Instance.new("Frame")
+	espLayer.Name = "BoxEspLayer"
+	espLayer.Size = UDim2.fromScale(1, 1)
+	espLayer.BackgroundTransparency = 1
+	espLayer.BorderSizePixel = 0
+	espLayer.ClipsDescendants = true
+	espLayer.ZIndex = 5
+	espLayer.Parent = vp
+
+	local tag = Instance.new("TextLabel")
+	tag.Size = UDim2.new(1, -4, 0, 16)
+	tag.Position = UDim2.new(0, 2, 1, -18)
+	tag.BackgroundTransparency = 1
+	tag.Font = Enum.Font.Code
+	tag.TextSize = 10
+	tag.TextXAlignment = Enum.TextXAlignment.Left
+	tag.TextColor3 = Theme.Muted
+	tag.Text = label
+	tag.ZIndex = 6
+	tag.Parent = cell
+
+	return vp, cam, overlay, espLayer
+end
+
+local vp1, cam1, overlay1, espLayer1 = makeViewport(0, "CAM 1 — LIVE")
+local vp2, cam2, overlay2, espLayer2 = makeViewport(0.5, "CAM 2 — LIVE")
+
+makeBelowFreezeBtn(0, 6, function(btn)
+	freeze1 = not freeze1
+	local active = getCamera()
+	if freeze1 then
+		frozenCf1 = active and active.CFrame or cam1.CFrame
+		frozenFov1 = active and active.FieldOfView or cam1.FieldOfView
+	else
+		frozenCf1 = nil
+		frozenFov1 = nil
+	end
+	styleFreezeBtn(btn, freeze1)
+end)
+
+makeBelowFreezeBtn(0.5, 3, function(btn)
+	freeze2 = not freeze2
+	local active = getCamera()
+	if freeze2 then
+		frozenCf2 = active and active.CFrame or cam2.CFrame
+		frozenFov2 = active and active.FieldOfView or cam2.FieldOfView
+	else
+		frozenCf2 = nil
+		frozenFov2 = nil
+	end
+	styleFreezeBtn(btn, freeze2)
+end)
+
+-- Bottom-right square resize grip
+local resizeGrip = Instance.new("TextButton")
+resizeGrip.Size = UDim2.fromOffset(18, 18)
+resizeGrip.Position = UDim2.new(1, -18, 1, -18)
+resizeGrip.BackgroundColor3 = Theme.Surface
+resizeGrip.TextColor3 = Theme.Muted
+resizeGrip.Font = Enum.Font.Code
+resizeGrip.TextSize = 12
+resizeGrip.Text = "//"
+resizeGrip.BorderSizePixel = 0
+resizeGrip.ZIndex = 20
+resizeGrip.Parent = window
+
+local function syncLayoutForWindow()
+	local side = math.max(window.AbsoluteSize.X, MIN_WINDOW_SIZE)
+	local innerW = side - 16
+	local camBoxH = math.clamp(math.floor(side * 0.504), 176, 360)
+	local spaceH = math.clamp(math.floor(side * 0.652), 140, 520)
+
+	nelkoeBox.Size = UDim2.new(1, 0, 0, camBoxH)
+	belowCamsSpace.Size = UDim2.new(1, 0, 0, spaceH)
+
+	mePage.CanvasSize = UDim2.new(0, 0, 0, camBoxH + spaceH + 16)
+	settingsPage.CanvasSize = UDim2.new(0, 0, 0, math.max(innerW, 120))
+end
+
+syncLayoutForWindow()
+
+-- Part + Player + Self + Gear + Object Image + Box ESP Pools (dirty-checked)
+type SlotCache = {
+	src: BasePart?,
+	meshId: string,
+	textureId: string,
+	cf: CFrame,
+	size: Vector3,
+	color: Color3,
+	transparency: number,
+}
+
+type ObjectImageEntry = {
+	srcPart: BasePart,
+	isGear: boolean,
+	face: Enum.NormalId,
+	texture: string,
+	color: Color3,
+	transparency: number,
+	isTexture: boolean,
+	studsU: number,
+	studsV: number,
+	score: number,
+	occluded: boolean,
+	lastOccCheck: number,
+	lastCamPos: Vector3,
+}
+
+type RigSlot = {
+	model: Model,
+	parts: { [string]: Part },
+	cache: { [string]: BasePart? },
+}
+
+type EspBoxSlot = {
+	frame: Frame,
+	label: TextLabel,
+	lastName: string,
+	lastDist: number,
+}
+
+local partPool1: { Part } = {}
+local partPool2: { Part } = {}
+local partCache1: { SlotCache } = {}
+local partCache2: { SlotCache } = {}
+
+local rigPool1: { RigSlot } = {}
+local rigPool2: { RigSlot } = {}
+
+local gearPool1: { Part } = {}
+local gearPool2: { Part } = {}
+local gearCache1: { SlotCache } = {}
+local gearCache2: { SlotCache } = {}
+
+local projPool1: { ImageLabel } = {}
+local projPool2: { ImageLabel } = {}
+
+local espPool1: { EspBoxSlot } = {}
+local espPool2: { EspBoxSlot } = {}
+
+local selfRig1: RigSlot? = nil
+local selfRig2: RigSlot? = nil
+
+local function normalizeAssetId(raw: string?): string
+	if not raw or raw == "" then
+		return ""
+	end
+	if string.match(raw, "^%d+$") then
+		return "rbxassetid://" .. raw
+	end
+	return raw
+end
+
+local function isFaceDecal(desc: Instance, part: BasePart): boolean
+	if not desc:IsA("Decal") or desc:IsA("Texture") then
+		return false
+	end
+	if string.lower(desc.Name) == "face" then
+		return true
+	end
+	if part.Name == "Head" and desc.Face == Enum.NormalId.Front then
+		return true
+	end
+	return false
+end
+
+local function getOrCreateWorld(vp: ViewportFrame): WorldModel
+	local existing = vp:FindFirstChild("PoolWorld")
+	if existing and existing:IsA("WorldModel") then
+		return existing
+	end
+	local world = Instance.new("WorldModel")
+	world.Name = "PoolWorld"
+	world.Parent = vp
+	return world
+end
+
+local function initPartPool(vp: ViewportFrame, target: { Part }, cache: { SlotCache }, count: number, prefix: string)
+	local world = getOrCreateWorld(vp)
+	for i = 1, count do
+		local p = Instance.new("Part")
+		p.Name = prefix .. "_" .. tostring(i)
+		p.Anchored = true
+		p.CanCollide = false
+		p.CastShadow = false
+		p.Material = Enum.Material.SmoothPlastic
+		p.Size = Vector3.one
+		p.Transparency = 1
+		p.Parent = world
+		target[i] = p
+		cache[i] = {
+			src = nil,
+			meshId = "",
+			textureId = "",
+			cf = CFrame.identity,
+			size = Vector3.one,
+			color = Color3.new(),
+			transparency = 1,
+		}
+	end
+end
+
+local function initProjectedPool(parent: Frame, poolOut: { ImageLabel })
+	for i = 1, OBJECT_IMAGE_POOL_SIZE do
+		local img = Instance.new("ImageLabel")
+		img.Name = "ProjFaceImg_" .. tostring(i)
+		img.BackgroundTransparency = 1
+		img.BorderSizePixel = 0
+		img.Image = ""
+		img.ImageTransparency = 1
+		img.Visible = false
+		img.Parent = parent
+		poolOut[i] = img
+	end
+end
+
+local function initEspPool(parent: Frame, poolOut: { EspBoxSlot })
+	for i = 1, CHAR_POOL_SIZE do
+		local box = Instance.new("Frame")
+		box.Name = "BoxEsp_" .. tostring(i)
+		box.BackgroundTransparency = 1
+		box.BorderSizePixel = 0
+		box.Visible = false
+		box.Parent = parent
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Theme.Active
+		stroke.Thickness = 1
+		stroke.Transparency = 0.15
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent = box
+
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.new(1, 4, 0, 12)
+		label.Position = UDim2.fromOffset(-2, -13)
+		label.BackgroundTransparency = 1
+		label.Font = Enum.Font.Code
+		label.TextSize = 9
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.TextColor3 = Theme.Text
+		label.Text = ""
+		label.Parent = box
+
+		poolOut[i] = { frame = box, label = label, lastName = "", lastDist = -1 }
+	end
+end
+
+local function createRigSlot(world: WorldModel, name: string): RigSlot
+	local m = Instance.new("Model")
+	m.Name = name
+	m.Parent = world
+	local map: { [string]: Part } = {}
+	local cache: { [string]: BasePart? } = {}
+	for _, limbName in ipairs(R6_R15_LIMBS) do
+		local p = Instance.new("Part")
+		p.Name = limbName
+		p.Anchored = true
+		p.CanCollide = false
+		p.CastShadow = false
+		p.Material = Enum.Material.SmoothPlastic
+		p.Size = Vector3.one
+		p.Transparency = 1
+		p.Parent = m
+		map[limbName] = p
+		cache[limbName] = nil
+	end
+	return { model = m, parts = map, cache = cache }
+end
+
+local function initRigPool(vp: ViewportFrame, target: { RigSlot })
+	local world = getOrCreateWorld(vp)
+	for i = 1, CHAR_POOL_SIZE do
+		target[i] = createRigSlot(world, "RigSlot_" .. tostring(i))
+	end
+end
+
+initPartPool(vp1, partPool1, partCache1, POOL_SIZE, "PartSlot")
+initPartPool(vp2, partPool2, partCache2, POOL_SIZE, "PartSlot")
+initRigPool(vp1, rigPool1)
+initRigPool(vp2, rigPool2)
+initPartPool(vp1, gearPool1, gearCache1, GEAR_POOL_SIZE, "GearSlot")
+initPartPool(vp2, gearPool2, gearCache2, GEAR_POOL_SIZE, "GearSlot")
+initProjectedPool(overlay1, projPool1)
+initProjectedPool(overlay2, projPool2)
+initEspPool(espLayer1, espPool1)
+initEspPool(espLayer2, espPool2)
+selfRig1 = createRigSlot(getOrCreateWorld(vp1), "SelfRig")
+selfRig2 = createRigSlot(getOrCreateWorld(vp2), "SelfRig")
+
+local function isFirstPersonFov(camCf: CFrame, char: Model?): boolean
+	if not char then
+		return false
+	end
+	local head = char:FindFirstChild("Head")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local anchor: BasePart? = (head and head:IsA("BasePart") and head) or (root and root:IsA("BasePart") and root) or nil
+	if not anchor then
+		return false
+	end
+	return (camCf.Position - anchor.Position).Magnitude <= FIRST_PERSON_DISTANCE_THRESHOLD
+end
+
+local function isGearPart(inst: Instance, selfChar: Model?): boolean
+	if not selfChar then
+		return false
+	end
+	local cur: Instance? = inst
+	while cur and cur ~= selfChar do
+		if cur:IsA("Tool") or cur:IsA("Accoutrement") then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function extractMeshTexture(src: BasePart): (string, string)
+	if src:IsA("MeshPart") then
+		return "", normalizeAssetId(src.TextureID)
+	end
+	local sm = src:FindFirstChildOfClass("SpecialMesh")
+	if sm then
+		return normalizeAssetId(sm.MeshId), normalizeAssetId(sm.TextureId)
+	end
+	return "", ""
+end
+
+local function applyMeshToSlot(slot: Part, meshId: string, textureId: string)
+	local sm = slot:FindFirstChildOfClass("SpecialMesh")
+	if meshId ~= "" or textureId ~= "" then
+		if not sm then
+			sm = Instance.new("SpecialMesh")
+			sm.Parent = slot
+		end
+		sm.MeshType = meshId ~= "" and Enum.MeshType.FileMesh or Enum.MeshType.Brick
+		sm.MeshId = meshId
+		sm.TextureId = textureId
+		sm.Scale = Vector3.one
+	elseif sm then
+		sm:Destroy()
+	end
+end
+
+local function syncPartPool(pool: { Part }, cache: { SlotCache }, parts: { BasePart }, forceHide: boolean?)
+	for i = 1, #pool do
+		local slot = pool[i]
+		local c = cache[i]
+		local src = parts[i]
+		if not forceHide and src and src.Parent then
+			local meshId, texId = extractMeshTexture(src)
+			local tr = math.clamp(src.Transparency, 0, 0.9)
+			if
+				c.src ~= src
+				or c.meshId ~= meshId
+				or c.textureId ~= texId
+				or c.cf ~= src.CFrame
+				or c.size ~= src.Size
+				or c.color ~= src.Color
+				or c.transparency ~= tr
+			then
+				slot.Shape = src:IsA("Part") and src.Shape or Enum.PartType.Block
+				slot.Size = src.Size
+				slot.CFrame = src.CFrame
+				slot.Color = src.Color
+				slot.Transparency = tr
+				applyMeshToSlot(slot, meshId, texId)
+				c.src = src
+				c.meshId = meshId
+				c.textureId = texId
+				c.cf = src.CFrame
+				c.size = src.Size
+				c.color = src.Color
+				c.transparency = tr
+			end
+		elseif c.transparency ~= 1 then
+			slot.Transparency = 1
+			applyMeshToSlot(slot, "", "")
+			c.src = nil
+			c.meshId = ""
+			c.textureId = ""
+			c.transparency = 1
+		end
+	end
+end
+
+local function getFaceBasis(face: Enum.NormalId): (Vector3, Vector3, Vector3)
+	if face == Enum.NormalId.Front then
+		return Vector3.new(0, 0, -1), Vector3.new(1, 0, 0), Vector3.new(0, 1, 0)
+	elseif face == Enum.NormalId.Back then
+		return Vector3.new(0, 0, 1), Vector3.new(-1, 0, 0), Vector3.new(0, 1, 0)
+	elseif face == Enum.NormalId.Right then
+		return Vector3.new(1, 0, 0), Vector3.new(0, 0, -1), Vector3.new(0, 1, 0)
+	elseif face == Enum.NormalId.Left then
+		return Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 1, 0)
+	elseif face == Enum.NormalId.Top then
+		return Vector3.new(0, 1, 0), Vector3.new(1, 0, 0), Vector3.new(0, 0, -1)
+	else
+		return Vector3.new(0, -1, 0), Vector3.new(1, 0, 0), Vector3.new(0, 0, 1)
+	end
+end
+
+local function getFaceDimensions(size: Vector3, face: Enum.NormalId): (number, number)
+	if face == Enum.NormalId.Front or face == Enum.NormalId.Back then
+		return size.X, size.Y
+	elseif face == Enum.NormalId.Left or face == Enum.NormalId.Right then
+		return size.Z, size.Y
+	else
+		return size.X, size.Z
+	end
+end
+
+local occludeParams = RaycastParams.new()
+occludeParams.FilterType = Enum.RaycastFilterType.Exclude
+occludeParams.IgnoreWater = true
+
+local function isFaceOccludedCached(
+	entry: ObjectImageEntry,
+	camPos: Vector3,
+	faceCenterWorld: Vector3,
+	srcPart: BasePart,
+	selfChar: Model?,
+	now: number
+): boolean
+	if (now - entry.lastOccCheck) < OCCLUSION_CHECK_INTERVAL and (camPos - entry.lastCamPos).Magnitude < 1.25 then
+		return entry.occluded
+	end
+
+	entry.lastOccCheck = now
+	entry.lastCamPos = camPos
+
+	local delta = faceCenterWorld - camPos
+	local dist = delta.Magnitude
+	if dist <= 0.5 then
+		entry.occluded = false
+		return false
+	end
+
+	if selfChar then
+		occludeParams.FilterDescendantsInstances = { screenGui, selfChar }
+	else
+		occludeParams.FilterDescendantsInstances = { screenGui }
+	end
+
+	local rayVec = delta.Unit * math.max(dist - 0.25, 0.1)
+	local hit = Workspace:Raycast(camPos, rayVec, occludeParams)
+	if not hit then
+		entry.occluded = false
+		return false
+	end
+
+	local hitInst = hit.Instance
+	if hitInst == srcPart or hitInst:IsDescendantOf(srcPart) then
+		entry.occluded = false
+		return false
+	end
+	if srcPart.Parent and srcPart.Parent:IsA("Model") and hitInst:IsDescendantOf(srcPart.Parent) then
+		entry.occluded = false
+		return false
+	end
+	if hitInst:IsA("BasePart") and hitInst.Transparency >= 0.85 then
+		entry.occluded = false
+		return false
+	end
+
+	entry.occluded = true
+	return true
+end
+
+local function projectFaceToViewport(
+	vp: ViewportFrame,
+	cam: Camera,
+	entries: { ObjectImageEntry },
+	pool: { ImageLabel },
+	hideGear: boolean,
+	hideFaces: boolean,
+	selfChar: Model?,
+	now: number
+)
+	local vpSize = vp.AbsoluteSize
+	if vpSize.X <= 1 or vpSize.Y <= 1 then
+		for i = 1, #pool do
+			if pool[i].Visible then
+				pool[i].Visible = false
+			end
+		end
+		return
+	end
+
+	local fovRad = math.rad(cam.FieldOfView)
+	local tanHalfFov = math.tan(fovRad * 0.5)
+	local aspect = vpSize.X / vpSize.Y
+	local camCf = cam.CFrame
+	local camPos = camCf.Position
+
+	local function worldToVp(worldPos: Vector3): (number, number, boolean)
+		local rel = camCf:PointToObjectSpace(worldPos)
+		local depth = -rel.Z
+		if depth <= 0.25 then
+			return 0, 0, false
+		end
+		local invDepth = 1 / depth
+		local ndcX = rel.X * invDepth / (tanHalfFov * aspect)
+		local ndcY = rel.Y * invDepth / tanHalfFov
+		return (ndcX * 0.5 + 0.5) * vpSize.X, (-ndcY * 0.5 + 0.5) * vpSize.Y, true
+	end
+
+	for i = 1, #pool do
+		local img = pool[i]
+		local entry = entries[i]
+		if not entry or not entry.srcPart.Parent or entry.texture == "" or (hideGear and entry.isGear) then
+			if img.Visible then
+				img.Visible = false
+			end
+			continue
+		end
+
+		local src = entry.srcPart
+		if hideFaces and src.Name == "Head" and entry.face == Enum.NormalId.Front and not entry.isTexture then
+			if img.Visible then
+				img.Visible = false
+			end
+			continue
+		end
+
+		local srcCf = src.CFrame
+		local srcSize = src.Size
+		local normalLocal, rightLocal, upLocal = getFaceBasis(entry.face)
+		local w, h = getFaceDimensions(srcSize, entry.face)
+		local absN = Vector3.new(math.abs(normalLocal.X), math.abs(normalLocal.Y), math.abs(normalLocal.Z))
+		local normalExtent = srcSize:Dot(absN) * 0.5
+		local faceCenterLocal = normalLocal * normalExtent
+		local faceCenterWorld = srcCf:PointToWorldSpace(faceCenterLocal)
+		local normalWorld = srcCf:VectorToWorldSpace(normalLocal)
+		if normalWorld:Dot(camPos - faceCenterWorld) <= 0 then
+			if img.Visible then
+				img.Visible = false
+			end
+			continue
+		end
+
+		if isFaceOccludedCached(entry, camPos, faceCenterWorld, src, selfChar, now) then
+			if img.Visible then
+				img.Visible = false
+			end
+			continue
+		end
+
+		local halfW = w * 0.5
+		local halfH = h * 0.5
+		local c1 = srcCf:PointToWorldSpace(faceCenterLocal + rightLocal * -halfW + upLocal * halfH)
+		local c2 = srcCf:PointToWorldSpace(faceCenterLocal + rightLocal * halfW + upLocal * halfH)
+		local c3 = srcCf:PointToWorldSpace(faceCenterLocal + rightLocal * -halfW + upLocal * -halfH)
+		local c4 = srcCf:PointToWorldSpace(faceCenterLocal + rightLocal * halfW + upLocal * -halfH)
+
+		local x1, y1, ok1 = worldToVp(c1)
+		local x2, y2, ok2 = worldToVp(c2)
+		local x3, y3, ok3 = worldToVp(c3)
+		local x4, y4, ok4 = worldToVp(c4)
+		if not (ok1 and ok2 and ok3 and ok4) then
+			if img.Visible then
+				img.Visible = false
+			end
+			continue
+		end
+
+		local minX = math.min(x1, x2, x3, x4)
+		local maxX = math.max(x1, x2, x3, x4)
+		local minY = math.min(y1, y2, y3, y4)
+		local maxY = math.max(y1, y2, y3, y4)
+		local boxW = maxX - minX
+		local boxH = maxY - minY
+
+		if boxW < 4 or boxH < 4 or maxX < 0 or maxY < 0 or minX > vpSize.X or minY > vpSize.Y then
+			if img.Visible then
+				img.Visible = false
+			end
+			continue
+		end
+
+		img.Position = UDim2.fromOffset(math.floor(minX), math.floor(minY))
+		img.Size = UDim2.fromOffset(math.ceil(boxW), math.ceil(boxH))
+		if img.Image ~= entry.texture then
+			img.Image = entry.texture
+		end
+		img.ImageColor3 = entry.color
+		img.ImageTransparency = math.clamp(entry.transparency, 0.1, 0.92)
+		if entry.isTexture then
+			img.ScaleType = Enum.ScaleType.Tile
+			local uCount = math.max(1, math.floor(w / math.max(entry.studsU, 0.25)))
+			local vCount = math.max(1, math.floor(h / math.max(entry.studsV, 0.25)))
+			img.TileSize = UDim2.fromScale(1 / uCount, 1 / vCount)
+		else
+			img.ScaleType = Enum.ScaleType.Stretch
+			img.TileSize = UDim2.fromScale(1, 1)
+		end
+		img.ZIndex = math.clamp(64 - math.floor(entry.score), 2, 60)
+		if not img.Visible then
+			img.Visible = true
+		end
+	end
+end
+
+local function updateBoxEsp(vp: ViewportFrame, cam: Camera, models: { Model }, pool: { EspBoxSlot })
+	local vpSize = vp.AbsoluteSize
+	if vpSize.X <= 1 or vpSize.Y <= 1 then
+		for i = 1, #pool do
+			if pool[i].frame.Visible then
+				pool[i].frame.Visible = false
+			end
+		end
+		return
+	end
+
+	local fovRad = math.rad(cam.FieldOfView)
+	local tanHalfFov = math.tan(fovRad * 0.5)
+	local aspect = vpSize.X / vpSize.Y
+	local camCf = cam.CFrame
+	local camPos = camCf.Position
+
+	for i = 1, #pool do
+		local slot = pool[i]
+		local char = models[i]
+		if not char or not char.Parent then
+			if slot.frame.Visible then
+				slot.frame.Visible = false
+			end
+			continue
+		end
+
+		local minX, maxX = math.huge, -math.huge
+		local minY, maxY = math.huge, -math.huge
+		local anyFront = false
+
+		for _, limbName in ipairs(R6_R15_LIMBS) do
+			local limb = char:FindFirstChild(limbName)
+			if limb and limb:IsA("BasePart") then
+				local cf = limb.CFrame
+				local sz = limb.Size
+				for _, corner in ipairs(UNIT_CORNERS) do
+					local worldPt = cf:PointToWorldSpace(corner * sz)
+					local rel = camCf:PointToObjectSpace(worldPt)
+					local depth = -rel.Z
+					if depth > 0.25 then
+						anyFront = true
+						local invDepth = 1 / depth
+						local px = ((rel.X * invDepth / (tanHalfFov * aspect)) * 0.5 + 0.5) * vpSize.X
+						local py = (-(rel.Y * invDepth / tanHalfFov) * 0.5 + 0.5) * vpSize.Y
+						if px < minX then minX = px end
+						if px > maxX then maxX = px end
+						if py < minY then minY = py end
+						if py > maxY then maxY = py end
+					end
+				end
+			end
+		end
+
+		if not anyFront or maxX < 0 or maxY < 0 or minX > vpSize.X or minY > vpSize.Y then
+			if slot.frame.Visible then
+				slot.frame.Visible = false
+			end
+			continue
+		end
+
+		local w = math.max(4, math.ceil(maxX - minX))
+		local h = math.max(4, math.ceil(maxY - minY))
+		slot.frame.Position = UDim2.fromOffset(math.floor(minX), math.floor(minY))
+		slot.frame.Size = UDim2.fromOffset(w, h)
+
+		local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local dist = root and math.floor((root.Position - camPos).Magnitude) or 0
+		if slot.lastName ~= char.Name or slot.lastDist ~= dist then
+			slot.lastName = char.Name
+			slot.lastDist = dist
+			slot.label.Text = string.format("%s [%d]", char.Name, dist)
+		end
+		if not slot.frame.Visible then
+			slot.frame.Visible = true
+		end
+	end
+end
+
+local function syncRigSlot(slot: RigSlot?, char: Model?, hideHead: boolean?)
+	if not slot then return end
+	if char and char.Parent then
+		for limbName, limbPart in pairs(slot.parts) do
+			local src = char:FindFirstChild(limbName)
+			if src and src:IsA("BasePart") then
+				local tr = (hideHead and limbName == "Head") and 1 or math.clamp(src.Transparency, 0, 0.85)
+				if slot.cache[limbName] ~= src or limbPart.CFrame ~= src.CFrame or limbPart.Size ~= src.Size or limbPart.Transparency ~= tr then
+					limbPart.Shape = limbName == "Head" and Enum.PartType.Ball or Enum.PartType.Block
+					limbPart.Size = src.Size
+					limbPart.CFrame = src.CFrame
+					limbPart.Color = src.Color
+					limbPart.Transparency = tr
+					slot.cache[limbName] = src
+				end
+			elseif slot.cache[limbName] ~= nil then
+				limbPart.Transparency = 1
+				slot.cache[limbName] = nil
+			end
+		end
+	else
+		for limbName, limbPart in pairs(slot.parts) do
+			if slot.cache[limbName] ~= nil then
+				limbPart.Transparency = 1
+				slot.cache[limbName] = nil
+			end
+		end
+	end
+end
+
+local function syncRigPool(pool: { RigSlot }, models: { Model }, hideHeads: boolean?)
+	for i = 1, CHAR_POOL_SIZE do
+		syncRigSlot(pool[i], models[i], hideHeads)
+	end
+end
+
+local function collectSelfGears(char: Model?, out: { BasePart })
+	table.clear(out)
+	if not char then return end
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Tool") or child:IsA("Accoutrement") then
+			for _, desc in ipairs(child:GetDescendants()) do
+				if desc:IsA("BasePart") and desc.Transparency < 0.98 then
+					table.insert(out, desc)
+					if #out >= GEAR_POOL_SIZE then
+						return
+					end
+				end
+			end
+		end
+	end
+end
+
+type ScoredPart = { part: BasePart, score: number }
+type ScoredModel = { model: Model, score: number }
+
+local playerCandidates: { ScoredModel } = {}
+local partCandidates: { ScoredPart } = {}
+local imageCandidates: { ObjectImageEntry } = {}
+local selfGears: { BasePart } = {}
+local parts1: { BasePart } = {}
+local players1: { Model } = {}
+local objImgs1: { ObjectImageEntry } = {}
+local parts2: { BasePart } = {}
+local players2: { Model } = {}
+local objImgs2: { ObjectImageEntry } = {}
+
+local firstPerson1 = false
+local firstPerson2 = false
+local lastHeaderText = ""
+
+local function getPlayerCharSet(): { [Model]: boolean }
+	local set: { [Model]: boolean } = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if char and char.Parent then
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				set[char] = true
+			end
+		end
+	end
+	return set
+end
+
+local function pushImageEntry(
+	out: { ObjectImageEntry },
+	part: BasePart,
+	isGear: boolean,
+	face: Enum.NormalId,
+	rawTex: string,
+	color: Color3,
+	transparency: number,
+	isTexture: boolean,
+	studsU: number,
+	studsV: number,
+	score: number
+)
+	local tex = normalizeAssetId(rawTex)
+	if tex == "" or transparency >= 0.98 then
+		return
+	end
+	table.insert(out, {
+		srcPart = part,
+		isGear = isGear,
+		face = face,
+		texture = tex,
+		color = color,
+		transparency = transparency,
+		isTexture = isTexture,
+		studsU = studsU,
+		studsV = studsV,
+		score = score,
+		occluded = false,
+		lastOccCheck = -10,
+		lastCamPos = Vector3.new(1e6, 1e6, 1e6),
+	})
+end
+
+local function collectObjectImagesFromHits(
+	hits: { BasePart },
+	camCf: CFrame,
+	selfChar: Model?,
+	outEntries: { ObjectImageEntry }
+)
+	table.clear(imageCandidates)
+	table.clear(outEntries)
+	local camPos = camCf.Position
+	local camLook = camCf.LookVector
+	local seenParts: { [BasePart]: boolean } = {}
+
+	for _, part in ipairs(hits) do
+		if not part:IsA("BasePart") or part:IsDescendantOf(screenGui) or seenParts[part] then
+			continue
+		end
+		seenParts[part] = true
+
+		local offset = part.Position - camPos
+		local dist = offset.Magnitude
+		if dist > SCAN_RADIUS then
+			continue
+		end
+		local dot = dist > 0 and (offset / dist):Dot(camLook) or 1
+		if dot <= -0.1 then
+			continue
+		end
+		local score = dist / math.max(dot, 0.2)
+		local gearFlag = isGearPart(part, selfChar)
+
+		if part:IsA("MeshPart") then
+			local meshTex = normalizeAssetId(part.TextureID)
+			if meshTex ~= "" then
+				pushImageEntry(imageCandidates, part, gearFlag, Enum.NormalId.Front, meshTex, part.Color, part.Transparency, false, 1, 1, score)
+			end
+		end
+
+		for _, desc in ipairs(part:GetDescendants()) do
+			if desc:IsA("Decal") then
+				if isFaceDecal(desc, part) then
+					continue
+				end
+				local isTex = desc:IsA("Texture")
+				pushImageEntry(
+					imageCandidates,
+					part,
+					gearFlag or isGearPart(desc, selfChar),
+					desc.Face,
+					desc.Texture,
+					desc.Color3,
+					desc.Transparency,
+					isTex,
+					isTex and (desc :: Texture).StudsPerTileU or 1,
+					isTex and (desc :: Texture).StudsPerTileV or 1,
+					score
+				)
+			elseif desc:IsA("SpecialMesh") then
+				local smTex = normalizeAssetId(desc.TextureId)
+				if smTex ~= "" then
+					pushImageEntry(imageCandidates, part, gearFlag or isGearPart(desc, selfChar), Enum.NormalId.Front, smTex, part.Color, part.Transparency, false, 1, 1, score)
+				end
+			elseif desc:IsA("SurfaceGui") and desc.Enabled then
+				for _, guiDesc in ipairs(desc:GetDescendants()) do
+					if (guiDesc:IsA("ImageLabel") or guiDesc:IsA("ImageButton")) and guiDesc.Visible then
+						pushImageEntry(
+							imageCandidates,
+							part,
+							gearFlag or isGearPart(guiDesc, selfChar),
+							desc.Face,
+							guiDesc.Image,
+							guiDesc.ImageColor3,
+							guiDesc.ImageTransparency,
+							false,
+							1,
+							1,
+							score
+						)
+					end
+				end
+			end
+		end
+	end
+
+	table.sort(imageCandidates, function(a, b) return a.score < b.score end)
+	for i = 1, math.min(#imageCandidates, OBJECT_IMAGE_POOL_SIZE) do
+		outEntries[i] = imageCandidates[i]
+	end
+end
+
+local function collectScene(
+	params: OverlapParams,
+	camCf: CFrame,
+	selfChar: Model?,
+	outParts: { BasePart },
+	outPlayers: { Model },
+	outImages: { ObjectImageEntry },
+	playerChars: { [Model]: boolean }
+)
+	table.clear(playerCandidates)
+	table.clear(partCandidates)
+	table.clear(outParts)
+	table.clear(outPlayers)
+
+	local camPos = camCf.Position
+	local camLook = camCf.LookVector
+	local hits = Workspace:GetPartBoundsInRadius(camPos, SCAN_RADIUS, params)
+	local added: { [Model]: boolean } = {}
+
+	for char in pairs(playerChars) do
+		local root = (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head") or char:FindFirstChildWhichIsA("BasePart")) :: BasePart?
+		if root then
+			local offset = root.Position - camPos
+			local dist = offset.Magnitude
+			if dist <= SCAN_RADIUS then
+				local dot = dist > 0 and (offset / dist):Dot(camLook) or 1
+				if dot > -0.25 then
+					added[char] = true
+					table.insert(playerCandidates, { model = char, score = dist / math.max(dot, 0.25) })
+				end
+			end
+		end
+	end
+
+	for _, part in ipairs(hits) do
+		if part:IsA("BasePart") and not part:IsDescendantOf(screenGui) then
+			local model = part:FindFirstAncestorOfClass("Model")
+			if model and playerChars[model] then
+				if not added[model] then
+					added[model] = true
+					local root = (model:FindFirstChild("HumanoidRootPart") or part) :: BasePart
+					local offset = root.Position - camPos
+					local dist = offset.Magnitude
+					local dot = dist > 0 and (offset / dist):Dot(camLook) or 1
+					if dot > -0.25 then
+						table.insert(playerCandidates, { model = model, score = dist / math.max(dot, 0.25) })
+					end
+				end
+			elseif part.Transparency < 0.98 and part.Size.Magnitude >= 1.5 then
+				local offset = part.Position - camPos
+				local dist = offset.Magnitude
+				local dot = dist > 0 and (offset / dist):Dot(camLook) or 1
+				if dot > 0.1 then
+					table.insert(partCandidates, { part = part, score = dist / math.max(dot, 0.15) })
+				end
+			end
+		end
+	end
+
+	table.sort(playerCandidates, function(a, b) return a.score < b.score end)
+	table.sort(partCandidates, function(a, b) return a.score < b.score end)
+
+	for i = 1, math.min(#playerCandidates, CHAR_POOL_SIZE) do
+		outPlayers[i] = playerCandidates[i].model
+	end
+	for i = 1, math.min(#partCandidates, POOL_SIZE) do
+		outParts[i] = partCandidates[i].part
+	end
+
+	collectObjectImagesFromHits(hits, camCf, selfChar, outImages)
+end
+
+track(RunService.RenderStepped:Connect(function()
+	if not screenGui.Parent or not window.Visible or not mePage.Visible then return end
+	local active = getCamera()
+	if not active then return end
+	local selfChar = LocalPlayer.Character
+	local now = os.clock()
+
+	if freeze1 and frozenCf1 then
+		cam1.CFrame = frozenCf1
+		cam1.FieldOfView = frozenFov1 or active.FieldOfView
+	else
+		cam1.CFrame = active.CFrame
+		cam1.FieldOfView = active.FieldOfView
+	end
+
+	if freeze2 and frozenCf2 then
+		cam2.CFrame = frozenCf2
+		cam2.FieldOfView = frozenFov2 or active.FieldOfView
+	else
+		cam2.CFrame = active.CFrame
+		cam2.FieldOfView = active.FieldOfView
+	end
+
+	local live1 = not freeze1
+	local live2 = not freeze2
+	projectFaceToViewport(vp1, cam1, objImgs1, projPool1, firstPerson1, live1, selfChar, now)
+	projectFaceToViewport(vp2, cam2, objImgs2, projPool2, firstPerson2, live2, selfChar, now)
+	updateBoxEsp(vp1, cam1, players1, espPool1)
+	updateBoxEsp(vp2, cam2, players2, espPool2)
+end))
+
+local scannerThread = task.spawn(function()
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	while screenGui.Parent do
+		task.wait(SCAN_INTERVAL)
+		if not screenGui.Parent then break end
+		if window.Visible and mePage.Visible then
+			local active = getCamera()
+			if active then
+				local selfChar = LocalPlayer.Character
+				params.FilterDescendantsInstances = {}
+				local playerChars = getPlayerCharSet()
+
+				collectSelfGears(selfChar, selfGears)
+				syncRigSlot(selfRig1, selfChar, not freeze1)
+				syncRigSlot(selfRig2, selfChar, not freeze2)
+
+				local cf1 = (freeze1 and frozenCf1) or active.CFrame
+				firstPerson1 = isFirstPersonFov(cf1, selfChar)
+				syncPartPool(gearPool1, gearCache1, selfGears, firstPerson1)
+				collectScene(params, cf1, selfChar, parts1, players1, objImgs1, playerChars)
+				syncPartPool(partPool1, partCache1, parts1, false)
+				syncRigPool(rigPool1, players1, not freeze1)
+
+				local cf2 = (freeze2 and frozenCf2) or active.CFrame
+				if freeze2 and frozenCf2 then
+					firstPerson2 = isFirstPersonFov(cf2, selfChar)
+					syncPartPool(gearPool2, gearCache2, selfGears, firstPerson2)
+					collectScene(params, cf2, selfChar, parts2, players2, objImgs2, playerChars)
+					syncPartPool(partPool2, partCache2, parts2, false)
+					syncRigPool(rigPool2, players2, false)
+				else
+					firstPerson2 = firstPerson1
+					syncPartPool(gearPool2, gearCache2, selfGears, firstPerson2)
+					table.move(parts1, 1, #parts1, 1, parts2)
+					for i = #parts1 + 1, #parts2 do parts2[i] = nil end
+					table.move(players1, 1, #players1, 1, players2)
+					for i = #players1 + 1, #players2 do players2[i] = nil end
+					table.move(objImgs1, 1, #objImgs1, 1, objImgs2)
+					for i = #objImgs1 + 1, #objImgs2 do objImgs2[i] = nil end
+					syncPartPool(partPool2, partCache2, parts2, false)
+					syncRigPool(rigPool2, players2, not freeze2)
+				end
+
+				local headerText = string.format(
+					"Nelkoeinc  |  view: %d  |  players: %d  |  gear: %d  |  objImgs: %d",
+					math.max(#parts1, #parts2),
+					math.max(#players1, #players2),
+					#selfGears,
+					math.max(#objImgs1, #objImgs2)
+				)
+				if headerText ~= lastHeaderText then
+					lastHeaderText = headerText
+					nelkoeHeader.Text = headerText
+				end
+			end
+		end
+	end
+end)
+
+-- Settings (UI unload + safe respawn only)
+local respawnBtn = makeButton(settingsPage, "RESPAWN CHARACTER", 1)
+local unloadBtn = makeButton(settingsPage, "UNLOAD UI", 2)
+
+track(respawnBtn.MouseButton1Click:Connect(function()
+	pcall(function()
+		LocalPlayer:LoadCharacter()
+	end)
+end))
+
+track(unloadBtn.MouseButton1Click:Connect(function()
+	if viewportConn then
+		viewportConn:Disconnect()
+		viewportConn = nil
+	end
+	for _, conn in ipairs(connections) do
+		conn:Disconnect()
+	end
+	table.clear(connections)
+	if coroutine.status(scannerThread) == "suspended" then
+		pcall(task.cancel, scannerThread)
+	end
+	screenGui:Destroy()
+end))
+
+local function setView(toSettings: boolean)
+	settingsPage.Visible = toSettings
+	mePage.Visible = not toSettings
+	gearBtn.TextColor3 = toSettings and Theme.Active or Theme.Text
+	meTab.BackgroundColor3 = toSettings and Theme.Surface or Theme.Active
+	meTab.TextColor3 = toSettings and Theme.Text or Theme.TextInverted
+end
+
+track(meTab.MouseButton1Click:Connect(function() setView(false) end))
+track(gearBtn.MouseButton1Click:Connect(function() setView(not settingsPage.Visible) end))
+
+-- Drag (Mouse + Touch) & Square Resize
+do
+	local dragging = false
+	local resizing = false
+	local dragStart = Vector2.zero
+	local startPos = window.Position
+	local startSize = window.Size
+	local activeInput: InputObject? = nil
+
+	track(topBar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			resizing = false
+			activeInput = input
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = window.Position
+		end
+	end))
+
+	track(resizeGrip.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			resizing = true
+			dragging = false
+			activeInput = input
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startSize = window.Size
+		end
+	end))
+
+	track(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if input ~= activeInput then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			local scale = uiScale.Scale > 0 and uiScale.Scale or 1
+			if dragging then
+				window.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X / scale,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y / scale
+				)
+			elseif resizing then
+				local cam = getCamera()
+				local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+				local maxSide = math.max(MIN_WINDOW_SIZE, math.floor(math.min(vp.X, vp.Y) / scale) - 24)
+				local rawDelta = math.max(delta.X, delta.Y) / scale
+				local side = math.clamp(math.floor(startSize.X.Offset + rawDelta), MIN_WINDOW_SIZE, maxSide)
+				window.Size = UDim2.fromOffset(side, side)
+				syncLayoutForWindow()
+			end
+		end
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input == activeInput then
+			dragging = false
+			resizing = false
+			activeInput = nil
+		end
+	end))
+end
+
+-- Close / Hover Open
+local function setHover(h: boolean)
+	openButton.BackgroundTransparency = h and 0 or 0.35
+	openButton.TextColor3 = h and Theme.Text or Theme.Muted
+end
+
+track(openButton.MouseEnter:Connect(function() setHover(true) end))
+track(openButton.MouseLeave:Connect(function() setHover(false) end))
+track(closeBtn.MouseButton1Click:Connect(function()
+	window.Visible = false
+	setHover(false)
+	openButton.Visible = true
+end))
+track(openButton.MouseButton1Click:Connect(function()
+	window.Visible = true
+	openButton.Visible = false
+end))
