@@ -1,0 +1,706 @@
+-- Dynamic Keyword + Semantic/Fuzzy Instance Scanner (Roblox Luau)
+-- Enter any base keyword into the input box; automatically expands to related terms and close string matches.
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local Config = {
+	defaultKeyword = "", -- Leave blank or set an initial keyword
+	enableFuzzyMatch = true,
+	maxFuzzyDistance = 1, -- Allowed character edits for words >= 4 chars
+	maxResults = 250
+}
+
+local FILTER_OPTIONS = {
+	"Modules",
+	"Scripts",
+	"Functions",
+	"Remotes",
+	"Values",
+	"Parts/Models"
+}
+
+local selectedFilters = {}
+for _, opt in ipairs(FILTER_OPTIONS) do
+	selectedFilters[opt] = true
+end
+
+local SEMANTIC_GROUPS = {
+	{ "moola", "money", "cash", "coin", "coins", "gold", "gem", "gems", "dollar", "dollars", "buck", "bucks", "credit", "credits", "token", "tokens", "currency", "wallet", "bank", "fund", "funds", "loot", "rich", "wealth", "peso", "robux", "ticket", "shard", "crystal" },
+	{ "health", "hp", "heal", "med", "medkit", "bandage", "potion", "life", "lives", "vital", "regen", "heart", "stamina", "energy", "shield", "armor" },
+	{ "weapon", "gun", "rifle", "pistol", "musket", "sword", "blade", "knife", "bow", "ammo", "bullet", "mag", "tool", "gear", "melee", "damage", "attack" },
+	{ "key", "keycard", "card", "pass", "code", "door", "gate", "lock", "unlock", "chest", "crate", "safe", "vault", "reward", "drop" },
+	{ "speed", "walk", "run", "sprint", "jump", "fly", "boost", "dash", "teleport", "tp", "portal", "spawn" },
+	{ "xp", "exp", "level", "lvl", "rank", "point", "points", "score", "stat", "stats", "quest", "task", "objective" },
+	{ "npc", "enemy", "mob", "boss", "guard", "citizen", "villager", "zombie", "monster", "target", "dummy", "bot" }
+}
+
+local function matchesSelectedFilters(obj)
+	local activeCount = 0
+	for _, opt in ipairs(FILTER_OPTIONS) do
+		if selectedFilters[opt] then activeCount += 1 end
+	end
+	if activeCount == #FILTER_OPTIONS then
+		return true
+	end
+	if activeCount == 0 then
+		return false
+	end
+
+	if selectedFilters["Modules"] and obj:IsA("ModuleScript") then
+		return true
+	end
+	if selectedFilters["Scripts"] and obj:IsA("LuaSourceContainer") then
+		return true
+	end
+	if selectedFilters["Functions"] and (
+		obj:IsA("RemoteFunction")
+		or obj:IsA("BindableFunction")
+	) then
+		return true
+	end
+	if selectedFilters["Remotes"] and (
+		obj:IsA("RemoteEvent")
+		or obj:IsA("UnreliableRemoteEvent")
+		or obj:IsA("BindableEvent")
+	) then
+		return true
+	end
+	if selectedFilters["Values"] and obj:IsA("ValueBase") then
+		return true
+	end
+	if selectedFilters["Parts/Models"] and (obj:IsA("BasePart") or obj:IsA("Model")) then
+		return true
+	end
+
+	return false
+end
+
+local function trim(s)
+	return (s:gsub("^%s*(.-)%s*$", "%1"))
+end
+
+local function getWordForms(word)
+	local forms = { [word] = true }
+	if #word > 3 then
+		if word:sub(-3) == "ies" then
+			forms[word:sub(1, -4) .. "y"] = true
+		elseif word:sub(-2) == "es" then
+			forms[word:sub(1, -3)] = true
+		elseif word:sub(-1) == "s" then
+			forms[word:sub(1, -2)] = true
+		else
+			forms[word .. "s"] = true
+		end
+	end
+	return forms
+end
+
+local function levenshtein(a, b)
+	local lenA, lenB = #a, #b
+	if lenA == 0 then return lenB end
+	if lenB == 0 then return lenA end
+	if math.abs(lenA - lenB) > Config.maxFuzzyDistance then
+		return Config.maxFuzzyDistance + 1
+	end
+
+	local prev = {}
+	for j = 0, lenB do prev[j] = j end
+
+	for i = 1, lenA do
+		local curr = { [0] = i }
+		local charA = a:byte(i)
+		for j = 1, lenB do
+			local cost = (charA == b:byte(j)) and 0 or 1
+			curr[j] = math.min(
+				prev[j] + 1,
+				curr[j - 1] + 1,
+				prev[j - 1] + cost
+			)
+		end
+		prev = curr
+	end
+	return prev[lenB]
+end
+
+local function expandKeywords(rawInput)
+	local cleaned = trim(rawInput or ""):lower()
+	if cleaned == "" then
+		return {}, {}
+	end
+
+	local activeSet = {}
+	local seedTokens = {}
+
+	for token in cleaned:gmatch("[^,%s]+") do
+		if #token >= 2 then
+			table.insert(seedTokens, token)
+			for form in pairs(getWordForms(token)) do
+				activeSet[form] = true
+			end
+
+			for _, group in ipairs(SEMANTIC_GROUPS) do
+				local groupMatched = false
+				for _, entry in ipairs(group) do
+					if entry == token or (#token >= 3 and string.find(entry, token, 1, true)) then
+						groupMatched = true
+						break
+					end
+				end
+				if groupMatched then
+					for _, entry in ipairs(group) do
+						activeSet[entry] = true
+					end
+				end
+			end
+		end
+	end
+
+	local expandedList = {}
+	for kw in pairs(activeSet) do
+		table.insert(expandedList, kw)
+	end
+	table.sort(expandedList, function(a, b)
+		if #a == #b then return a < b end
+		return #a < #b
+	end)
+
+	return expandedList, seedTokens
+end
+
+local function matchesExpanded(str, expandedList, seedTokens)
+	if type(str) ~= "string" or str == "" then return nil end
+	local lower = str:lower()
+
+	for _, kw in ipairs(expandedList) do
+		if string.find(lower, kw, 1, true) then
+			return kw
+		end
+	end
+
+	if Config.enableFuzzyMatch then
+		for word in lower:gmatch("[a-z0-9]+") do
+			if #word >= 4 then
+				for _, seed in ipairs(seedTokens) do
+					if #seed >= 4 and levenshtein(word, seed) <= Config.maxFuzzyDistance then
+						return seed .. "~" .. word
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getAnchorPart(inst)
+	if not inst or not inst.Parent then return nil end
+	if inst:IsA("BasePart") then return inst end
+	if inst:IsA("Model") then
+		return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	local ancestorModel = inst:FindFirstAncestorOfClass("Model")
+	if ancestorModel then
+		return ancestorModel.PrimaryPart or ancestorModel:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return inst.Parent:IsA("BasePart") and inst.Parent or inst.Parent:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function readValuePreview(inst)
+	if inst:IsA("ValueBase") then
+		local ok, val = pcall(function() return inst.Value end)
+		if ok then return tostring(val) end
+	end
+	return nil
+end
+
+local function checkAttributes(inst, expandedList, seedTokens)
+	local ok, attrs = pcall(function() return inst:GetAttributes() end)
+	if not ok or type(attrs) ~= "table" then return nil end
+	for attrName, attrVal in pairs(attrs) do
+		local kw = matchesExpanded(tostring(attrName), expandedList, seedTokens)
+			or matchesExpanded(tostring(attrVal), expandedList, seedTokens)
+		if kw then
+			return kw, string.format("%s=%s", tostring(attrName), tostring(attrVal))
+		end
+	end
+	return nil
+end
+
+local function scanWorkspace(rawKeyword)
+	local expandedList, seedTokens = expandKeywords(rawKeyword)
+	if #expandedList == 0 then
+		return {}, expandedList
+	end
+
+	local results = {}
+	local myChar = LocalPlayer.Character
+	local myRoot = myChar and (myChar:FindFirstChild("HumanoidRootPart") or myChar:FindFirstChildWhichIsA("BasePart"))
+	local myPos = myRoot and myRoot.Position or nil
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if #results >= Config.maxResults then break end
+		if myChar and obj:IsDescendantOf(myChar) then continue end
+		if not matchesSelectedFilters(obj) then continue end
+
+		local matchedKw = matchesExpanded(obj.Name, expandedList, seedTokens)
+		local detail = readValuePreview(obj)
+
+		if not matchedKw then
+			local attrKw, attrDetail = checkAttributes(obj, expandedList, seedTokens)
+			if attrKw then
+				matchedKw = attrKw
+				detail = attrDetail
+			end
+		end
+
+		if matchedKw then
+			local part = getAnchorPart(obj)
+			local pos = part and part.Position or nil
+			local dist = (myPos and pos) and math.floor((myPos - pos).Magnitude) or nil
+
+			table.insert(results, {
+				Instance = obj,
+				Name = obj.Name,
+				ClassName = obj.ClassName,
+				Keyword = matchedKw,
+				Detail = detail,
+				Path = obj:GetFullName(),
+				Part = part,
+				Position = pos,
+				Distance = dist
+			})
+		end
+	end
+
+	table.sort(results, function(a, b)
+		if a.Distance and b.Distance then return a.Distance < b.Distance end
+		if a.Distance then return true end
+		if b.Distance then return false end
+		return a.Name:lower() < b.Name:lower()
+	end)
+
+	return results, expandedList
+end
+
+local function formatResultsText(rawKeyword, expandedList, entries)
+	if #expandedList == 0 then
+		return "-- Enter a keyword in the blank box above and press Scan."
+	end
+	local header = string.format(
+		"-- Keyword Scan: \"%s\" (%d matches | %d related terms checked)",
+		rawKeyword,
+		#entries,
+		#expandedList
+	)
+	if #entries == 0 then
+		return header .. "\n-- 0 matches found."
+	end
+
+	local lines = { header }
+	for i, item in ipairs(entries) do
+		local valPart = item.Detail and (" | Value: " .. item.Detail) or ""
+		local posPart = item.Position
+			and string.format(" | Pos: Vector3.new(%.2f, %.2f, %.2f)", item.Position.X, item.Position.Y, item.Position.Z)
+			or ""
+		table.insert(lines, string.format("%d. [%s] %s (%s)%s%s", i, item.Keyword, item.Path, item.ClassName, valPart, posPart))
+	end
+	return table.concat(lines, "\n")
+end
+
+local function copyToClipboard(text)
+	for _, fnName in ipairs({ "setclipboard", "toclipboard", "set_clipboard" }) do
+		local fn = getfenv()[fnName]
+		if type(fn) == "function" then
+			if pcall(fn, text) then return true end
+		end
+	end
+	if type(Clipboard) == "table" and type(Clipboard.set) == "function" then
+		return pcall(Clipboard.set, text)
+	end
+	return false
+end
+
+local function getGuiParent()
+	local target = nil
+	pcall(function()
+		if type(gethui) == "function" then target = gethui() end
+	end)
+	if target then return target end
+	pcall(function()
+		local _ = CoreGui:GetChildren()
+		target = CoreGui
+	end)
+	if target then return target end
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local guiParent = getGuiParent()
+if not guiParent then return end
+
+for _, old in ipairs(guiParent:GetChildren()) do
+	if old.Name == "DynamicKeywordScannerGui" then
+		pcall(function() old:Destroy() end)
+	end
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "DynamicKeywordScannerGui"
+screenGui.ResetOnSpawn = false
+pcall(function() screenGui.IgnoreGuiInset = true end)
+pcall(function() screenGui.DisplayOrder = 2147483646 end)
+screenGui.Parent = guiParent
+
+local PAD = 10
+local GAP = 6
+local PANEL_W = 440
+local PANEL_H = 440
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
+mainFrame.Position = UDim2.new(0.5, -PANEL_W / 2, 0.5, -PANEL_H / 2)
+mainFrame.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
+mainFrame.BackgroundTransparency = 0.08
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.ZIndex = 1
+mainFrame.Parent = screenGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 6)
+
+local headerLbl = Instance.new("TextLabel")
+headerLbl.Size = UDim2.new(1, -(PAD * 2 + 28), 0, 24)
+headerLbl.Position = UDim2.new(0, PAD, 0, PAD)
+headerLbl.BackgroundTransparency = 1
+headerLbl.Font = Enum.Font.GothamBold
+headerLbl.TextSize = 12
+headerLbl.TextXAlignment = Enum.TextXAlignment.Left
+headerLbl.TextColor3 = Color3.fromRGB(130, 245, 160)
+headerLbl.Text = "Dynamic Scanner: Enter a keyword below"
+headerLbl.ZIndex = 2
+headerLbl.Parent = mainFrame
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 24, 0, 24)
+closeBtn.Position = UDim2.new(1, -(PAD + 24), 0, PAD)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+closeBtn.TextColor3 = Color3.fromRGB(230, 110, 110)
+closeBtn.Text = "×"
+closeBtn.ZIndex = 2
+closeBtn.Parent = mainFrame
+closeBtn.MouseButton1Click:Connect(function() screenGui:Destroy() end)
+
+local innerW = PANEL_W - (PAD * 2)
+local inputY = PAD + 24 + GAP
+
+local keywordBox = Instance.new("TextBox")
+keywordBox.Size = UDim2.new(0, innerW, 0, 30)
+keywordBox.Position = UDim2.new(0, PAD, 0, inputY)
+keywordBox.BackgroundColor3 = Color3.fromRGB(22, 27, 38)
+keywordBox.BorderSizePixel = 0
+keywordBox.Font = Enum.Font.GothamSemibold
+keywordBox.TextSize = 12
+keywordBox.TextXAlignment = Enum.TextXAlignment.Left
+keywordBox.TextColor3 = Color3.fromRGB(245, 250, 255)
+keywordBox.PlaceholderColor3 = Color3.fromRGB(135, 150, 175)
+keywordBox.PlaceholderText = "Type keyword here (e.g. moola, chest, weapon, key)..."
+keywordBox.Text = Config.defaultKeyword
+keywordBox.ClearTextOnFocus = false
+keywordBox.ZIndex = 2
+keywordBox.Parent = mainFrame
+Instance.new("UICorner", keywordBox).CornerRadius = UDim.new(0, 4)
+
+local boxPad = Instance.new("UIPadding")
+boxPad.PaddingLeft = UDim.new(0, 10)
+boxPad.PaddingRight = UDim.new(0, 10)
+boxPad.Parent = keywordBox
+
+local rowY = inputY + 30 + GAP
+local btnH = 26
+local filterW = math.floor((innerW - GAP * 3) * 0.28)
+local scanW = math.floor((innerW - GAP * 3) * 0.22)
+local copyW = math.floor((innerW - GAP * 3) * 0.25)
+local clearW = innerW - (filterW + scanW + copyW + GAP * 3)
+
+local filterBtn = Instance.new("TextButton")
+filterBtn.Size = UDim2.new(0, filterW, 0, btnH)
+filterBtn.Position = UDim2.new(0, PAD, 0, rowY)
+filterBtn.BackgroundColor3 = Color3.fromRGB(62, 48, 92)
+filterBtn.BorderSizePixel = 0
+filterBtn.Font = Enum.Font.GothamSemibold
+filterBtn.TextSize = 11
+filterBtn.TextColor3 = Color3.fromRGB(240, 235, 255)
+filterBtn.Text = "Filter"
+filterBtn.ZIndex = 2
+filterBtn.Parent = mainFrame
+Instance.new("UICorner", filterBtn).CornerRadius = UDim.new(0, 4)
+
+local scanBtn = Instance.new("TextButton")
+scanBtn.Size = UDim2.new(0, scanW, 0, btnH)
+scanBtn.Position = UDim2.new(0, PAD + filterW + GAP, 0, rowY)
+scanBtn.BackgroundColor3 = Color3.fromRGB(30, 58, 92)
+scanBtn.BorderSizePixel = 0
+scanBtn.Font = Enum.Font.GothamSemibold
+scanBtn.TextSize = 11
+scanBtn.TextColor3 = Color3.fromRGB(235, 242, 255)
+scanBtn.Text = "Scan"
+scanBtn.ZIndex = 2
+scanBtn.Parent = mainFrame
+Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 4)
+
+local copyBtn = Instance.new("TextButton")
+copyBtn.Size = UDim2.new(0, copyW, 0, btnH)
+copyBtn.Position = UDim2.new(0, PAD + filterW + GAP + scanW + GAP, 0, rowY)
+copyBtn.BackgroundColor3 = Color3.fromRGB(40, 88, 62)
+copyBtn.BorderSizePixel = 0
+copyBtn.Font = Enum.Font.GothamSemibold
+copyBtn.TextSize = 11
+copyBtn.TextColor3 = Color3.fromRGB(235, 255, 242)
+copyBtn.Text = "Copy All"
+copyBtn.ZIndex = 2
+copyBtn.Parent = mainFrame
+Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 4)
+
+local clearBtn = Instance.new("TextButton")
+clearBtn.Size = UDim2.new(0, clearW, 0, btnH)
+clearBtn.Position = UDim2.new(0, PAD + filterW + GAP + scanW + GAP + copyW + GAP, 0, rowY)
+clearBtn.BackgroundColor3 = Color3.fromRGB(92, 40, 46)
+clearBtn.BorderSizePixel = 0
+clearBtn.Font = Enum.Font.GothamSemibold
+clearBtn.TextSize = 11
+clearBtn.TextColor3 = Color3.fromRGB(255, 232, 235)
+clearBtn.Text = "Clear Scans"
+clearBtn.ZIndex = 2
+clearBtn.Parent = mainFrame
+Instance.new("UICorner", clearBtn).CornerRadius = UDim.new(0, 4)
+
+local outY = rowY + btnH + GAP
+local outH = PANEL_H - outY - PAD
+
+local outputScroll = Instance.new("ScrollingFrame")
+outputScroll.Size = UDim2.new(0, innerW, 0, outH)
+outputScroll.Position = UDim2.new(0, PAD, 0, outY)
+outputScroll.BackgroundColor3 = Color3.fromRGB(10, 12, 17)
+outputScroll.BorderSizePixel = 0
+outputScroll.ScrollBarThickness = 5
+outputScroll.CanvasSize = UDim2.new(0, 0, 0, outH)
+outputScroll.ZIndex = 2
+outputScroll.Parent = mainFrame
+Instance.new("UICorner", outputScroll).CornerRadius = UDim.new(0, 4)
+
+local DEFAULT_OUTPUT_TEXT = "-- Type a keyword in the blank box above and press Enter or click Scan."
+
+local outputBox = Instance.new("TextBox")
+outputBox.Size = UDim2.new(1, -16, 1, -12)
+outputBox.Position = UDim2.new(0, 8, 0, 6)
+outputBox.BackgroundTransparency = 1
+outputBox.ClearTextOnFocus = false
+outputBox.MultiLine = true
+outputBox.TextEditable = true
+outputBox.TextWrapped = true
+outputBox.Font = Enum.Font.Code
+outputBox.TextSize = 11
+outputBox.TextXAlignment = Enum.TextXAlignment.Left
+outputBox.TextYAlignment = Enum.TextYAlignment.Top
+outputBox.TextColor3 = Color3.fromRGB(220, 235, 250)
+outputBox.Text = DEFAULT_OUTPUT_TEXT
+outputBox.ZIndex = 3
+outputBox.Parent = outputScroll
+
+local latestFormattedText = ""
+
+local function syncOutputText()
+	outputBox.Text = latestFormattedText ~= "" and latestFormattedText or DEFAULT_OUTPUT_TEXT
+end
+
+outputBox.FocusLost:Connect(function()
+	syncOutputText()
+end)
+
+local OV_PAD = 6
+local OV_GAP = 5
+local OV_W = filterW
+local actH = 20
+local itemH = 24
+local OV_H = OV_PAD + actH + OV_GAP + (#FILTER_OPTIONS * (itemH + OV_GAP)) - OV_GAP + OV_PAD
+
+local overlayPanel = Instance.new("Frame")
+overlayPanel.Name = "FilterMultiselectOverlay"
+overlayPanel.Size = UDim2.new(0, OV_W, 0, OV_H)
+overlayPanel.Position = UDim2.new(0, PAD, 0, rowY + btnH + 2)
+overlayPanel.BackgroundColor3 = Color3.fromRGB(19, 23, 32)
+overlayPanel.BorderSizePixel = 0
+overlayPanel.Visible = false
+overlayPanel.ZIndex = 30
+overlayPanel.Parent = mainFrame
+Instance.new("UICorner", overlayPanel).CornerRadius = UDim.new(0, 5)
+
+local overlayStroke = Instance.new("UIStroke")
+overlayStroke.Color = Color3.fromRGB(105, 86, 155)
+overlayStroke.Thickness = 1
+overlayStroke.Parent = overlayPanel
+
+local actW = math.floor((OV_W - OV_PAD * 2 - OV_GAP) / 2)
+
+local allBtn = Instance.new("TextButton")
+allBtn.Size = UDim2.new(0, actW, 0, actH)
+allBtn.Position = UDim2.new(0, OV_PAD, 0, OV_PAD)
+allBtn.BackgroundColor3 = Color3.fromRGB(36, 68, 52)
+allBtn.BorderSizePixel = 0
+allBtn.Font = Enum.Font.GothamSemibold
+allBtn.TextSize = 9
+allBtn.TextColor3 = Color3.fromRGB(235, 255, 242)
+allBtn.Text = "All"
+allBtn.ZIndex = 31
+allBtn.Parent = overlayPanel
+Instance.new("UICorner", allBtn).CornerRadius = UDim.new(0, 4)
+
+local noneBtn = Instance.new("TextButton")
+noneBtn.Size = UDim2.new(0, OV_W - OV_PAD * 2 - OV_GAP - actW, 0, actH)
+noneBtn.Position = UDim2.new(0, OV_PAD + actW + OV_GAP, 0, OV_PAD)
+noneBtn.BackgroundColor3 = Color3.fromRGB(68, 38, 44)
+noneBtn.BorderSizePixel = 0
+noneBtn.Font = Enum.Font.GothamSemibold
+noneBtn.TextSize = 9
+noneBtn.TextColor3 = Color3.fromRGB(255, 232, 236)
+noneBtn.Text = "None"
+noneBtn.ZIndex = 31
+noneBtn.Parent = overlayPanel
+Instance.new("UICorner", noneBtn).CornerRadius = UDim.new(0, 4)
+
+local optionButtons = {}
+local yPos = OV_PAD + actH + OV_GAP
+
+for _, opt in ipairs(FILTER_OPTIONS) do
+	local itemBtn = Instance.new("TextButton")
+	itemBtn.Size = UDim2.new(0, OV_W - OV_PAD * 2, 0, itemH)
+	itemBtn.Position = UDim2.new(0, OV_PAD, 0, yPos)
+	itemBtn.BorderSizePixel = 0
+	itemBtn.Font = Enum.Font.GothamSemibold
+	itemBtn.TextSize = 10
+	itemBtn.TextTruncate = Enum.TextTruncate.AtEnd
+	itemBtn.TextXAlignment = Enum.TextXAlignment.Left
+	itemBtn.ZIndex = 31
+	itemBtn.Parent = overlayPanel
+	Instance.new("UICorner", itemBtn).CornerRadius = UDim.new(0, 4)
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 6)
+	pad.PaddingRight = UDim.new(0, 6)
+	pad.Parent = itemBtn
+
+	optionButtons[opt] = itemBtn
+	yPos += itemH + OV_GAP
+end
+
+local function runScan()
+	local rawInput = trim(keywordBox.Text)
+	if rawInput == "" then
+		headerLbl.Text = "Enter a keyword first"
+		keywordBox:CaptureFocus()
+		return
+	end
+
+	headerLbl.Text = string.format("Scanning \"%s\"...", rawInput)
+	task.wait()
+
+	local found, expandedList = scanWorkspace(rawInput)
+
+	latestFormattedText = formatResultsText(rawInput, expandedList, found)
+	syncOutputText()
+
+	local lineCount = select(2, latestFormattedText:gsub("\n", "\n")) + 1
+	local contentHeight = math.max(outH - 12, lineCount * 15 + 16)
+	outputBox.Size = UDim2.new(1, -16, 0, contentHeight)
+	outputScroll.CanvasSize = UDim2.new(0, 0, 0, contentHeight + 12)
+	outputScroll.CanvasPosition = Vector2.new(0, 0)
+
+	headerLbl.Text = string.format("Done: %d found (%d terms)", #found, #expandedList)
+end
+
+local function refreshFilterVisuals()
+	filterBtn.Text = "Filter"
+	for _, opt in ipairs(FILTER_OPTIONS) do
+		local active = selectedFilters[opt] == true
+		local btn = optionButtons[opt]
+		btn.Text = opt
+		btn.BackgroundColor3 = active and Color3.fromRGB(48, 76, 118) or Color3.fromRGB(27, 32, 44)
+		btn.TextColor3 = active and Color3.fromRGB(245, 250, 255) or Color3.fromRGB(165, 175, 195)
+	end
+end
+
+for _, opt in ipairs(FILTER_OPTIONS) do
+	optionButtons[opt].MouseButton1Click:Connect(function()
+		selectedFilters[opt] = not selectedFilters[opt]
+		refreshFilterVisuals()
+	end)
+end
+
+allBtn.MouseButton1Click:Connect(function()
+	for _, opt in ipairs(FILTER_OPTIONS) do
+		selectedFilters[opt] = true
+	end
+	refreshFilterVisuals()
+end)
+
+noneBtn.MouseButton1Click:Connect(function()
+	for _, opt in ipairs(FILTER_OPTIONS) do
+		selectedFilters[opt] = false
+	end
+	refreshFilterVisuals()
+end)
+
+filterBtn.MouseButton1Click:Connect(function()
+	overlayPanel.Visible = not overlayPanel.Visible
+end)
+
+local function clearScans()
+	latestFormattedText = ""
+	syncOutputText()
+	outputBox.Size = UDim2.new(1, -16, 1, -12)
+	outputScroll.CanvasSize = UDim2.new(0, 0, 0, outH)
+	outputScroll.CanvasPosition = Vector2.new(0, 0)
+	headerLbl.Text = "Dynamic Scanner: Cleared"
+end
+
+scanBtn.MouseButton1Click:Connect(runScan)
+clearBtn.MouseButton1Click:Connect(clearScans)
+
+keywordBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed then
+		runScan()
+	end
+end)
+
+copyBtn.MouseButton1Click:Connect(function()
+	if latestFormattedText == "" then return end
+	if copyToClipboard(latestFormattedText) then
+		copyBtn.Text = "Copied!"
+		task.delay(1.2, function()
+			if copyBtn and copyBtn.Parent then copyBtn.Text = "Copy All" end
+		end)
+	else
+		outputBox:CaptureFocus()
+		outputBox.SelectionStart = 1
+		outputBox.CursorPosition = #latestFormattedText + 1
+	end
+end)
+
+refreshFilterVisuals()
+
+task.defer(function()
+	if trim(keywordBox.Text) == "" then
+		keywordBox:CaptureFocus()
+	else
+		runScan()
+	end
+end)
